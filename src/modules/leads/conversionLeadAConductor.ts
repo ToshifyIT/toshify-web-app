@@ -130,24 +130,11 @@ function matchCatalogo(
 }
 
 
-export interface OpcionesValidacion {
-  /**
-   * Exigir el link de Drive cargado a mano. Por defecto SI, que es el criterio
-   * historico del boton "Convertir" del modulo Leads.
-   *
-   * Se pone en false cuando quien convierte prefiere que la carpeta se genere
-   * sola: si `url_folder` viene vacio, la conversion la crea y la guarda tanto
-   * en el lead como en el conductor.
-   */
-  exigirLinkDrive?: boolean
-}
-
 /**
  * Campos que exige la conversion. Devuelve las ETIQUETAS de los que faltan;
  * vacio = el lead se puede convertir.
  */
-export function validarCamposConversion(lead: Lead, opciones: OpcionesValidacion = {}): string[] {
-  const { exigirLinkDrive = true } = opciones
+export function validarCamposConversion(lead: Lead): string[] {
     // Validar todos los campos obligatorios para conductores
     const camposFaltantes: string[] = []
     if (!lead.nombre_completo?.trim()) camposFaltantes.push('Nombre completo')
@@ -170,10 +157,15 @@ export function validarCamposConversion(lead: Lead, opciones: OpcionesValidacion
     camposFaltantes.push(...faltantesEmergenciaLead(lead))
     // Licencia (ver ./licenciaLead.ts): para ser conductor tiene que tenerla
     if (estadoLicencia(lead.licencia) === 'no') camposFaltantes.push('Licencia (el lead indica que no tiene)')
-    else camposFaltantes.push(...faltantesLicencia(lead))
+    else {
+      camposFaltantes.push(...faltantesLicencia(lead))
+      // Alimentan licencia_estado_id / licencia_tipo_id del conductor
+      if (!lead.estado_licencia?.trim()) camposFaltantes.push('Estado de licencia')
+      if (!lead.tipo_licencia?.trim()) camposFaltantes.push('Tipo de licencia')
+    }
     if (!lead.experiencia_previa?.trim()) camposFaltantes.push('Experiencia previa')
     if (!lead.cochera?.trim()) camposFaltantes.push('Cochera')
-    if (exigirLinkDrive && !lead.url_folder?.trim()) camposFaltantes.push('Link de Documentación (Drive)')
+    if (!lead.url_folder?.trim()) camposFaltantes.push('Link de Documentación (Drive)')
   return camposFaltantes
 }
 
