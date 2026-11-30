@@ -146,6 +146,8 @@ export interface Lead {
   // Marca el momento en que el operador cambió manualmente el estado.
   // Si está seteado, el auto-cálculo de estado en loadLeads NO sobrescribe el valor.
   estado_manual_at?: string | null
+  /** Pantalla desde donde se convirtió a conductor ('leads' | 'programacion'). Desde 2026-11-30; antes queda null. */
+  convertido_desde?: 'leads' | 'programacion' | null
   fase_de_preguntas?: string | null
   causal_de_cierre?: string | null
   // Categoría al descartar (lista fija en modules/leads/motivoDescarte.ts)

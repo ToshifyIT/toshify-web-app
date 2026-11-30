@@ -17,7 +17,7 @@
  *
  * NO exponer: numero_motor, numero_chasis (identidad registral, se usan para
  * clonado), seguro_numero, titular, gps_uss/tipo_gps/traccar (identificadores
- * de rastreo), foto_url, documentos_urls, drive_folder_*, url_documentacion,
+ * de rastreo), foto_url, documentos_urls, url_documentacion,
  * notas (texto libre) y los campos created_by/updated_by (empleados internos).
  */
 
