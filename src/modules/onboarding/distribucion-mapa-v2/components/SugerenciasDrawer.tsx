@@ -471,10 +471,11 @@ function TarjetaPar({
           Compañero actual
         </div>
       )}
+      {/* En "Compañero actual" el compañero del candidato es la propia base: no se repite */}
       {soloCandidato ? (
-        <ExtremoTarjeta entidad={soloCandidato} />
+        <ExtremoTarjeta entidad={soloCandidato} mostrarCompanero={!esActual} />
       ) : (
-        <ExtremoTarjeta entidad={par.a} />
+        <ExtremoTarjeta entidad={par.a} mostrarCompanero={!esActual} />
       )}
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 9, padding: '6px 0 6px 22px' }}>
@@ -502,7 +503,7 @@ function TarjetaPar({
         </Badge>
       </div>
 
-      {!soloCandidato && <ExtremoTarjeta entidad={par.b} />}
+      {!soloCandidato && <ExtremoTarjeta entidad={par.b} mostrarCompanero={!esActual} />}
 
       <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 8 }}>
         {par.motivos.map((m, i) => (
@@ -521,7 +522,14 @@ function TarjetaPar({
   )
 }
 
-function ExtremoTarjeta({ entidad }: { entidad: EntidadMapa }) {
+function ExtremoTarjeta({
+  entidad,
+  mostrarCompanero = true,
+}: {
+  entidad: EntidadMapa
+  /** Conductor con el auto completo: muestra con quién lo comparte. */
+  mostrarCompanero?: boolean
+}) {
   const meta = [
     entidad.tipo === 'lead' ? `Lead · ${entidad.estadoLead || 'sin estado'}` : 'Conductor',
     entidad.documento ? `DNI ${entidad.documento}` : null,
@@ -561,6 +569,18 @@ function ExtremoTarjeta({ entidad }: { entidad: EntidadMapa }) {
           )}
         </div>
         <div style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 1 }}>{meta}</div>
+        {mostrarCompanero && entidad.tipo === 'conductor' && entidad.estadoCompanero === 'con_companero' && (
+          <div style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2 }}>
+            {/* Sin nombre si el compañero no está entre los cargados (p. ej. otra sede) */}
+            {entidad.companeroNombre ? (
+              <>
+                Compañero: <b style={{ color: 'var(--text-secondary)' }}>{entidad.companeroNombre}</b>
+              </>
+            ) : (
+              <b style={{ color: 'var(--text-secondary)' }}>Con compañero</b>
+            )}
+          </div>
+        )}
       </div>
     </div>
   )

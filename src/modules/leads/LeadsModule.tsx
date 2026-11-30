@@ -776,8 +776,8 @@ type LeadsCache = {
 let leadsCache: LeadsCache | null = null
 
 
-/** Sección "Otros leads a 40 min o menos por calle" del popup de parejas: oculta por ahora. */
-const MOSTRAR_LEADS_CERCA = false
+/** Sección "Otros leads a 40 min o menos por calle" del popup de parejas. */
+const MOSTRAR_LEADS_CERCA = true
 
 /**
  * Grupo de cada tarjeta: las de un mismo grupo no se combinan (se reemplazan).
