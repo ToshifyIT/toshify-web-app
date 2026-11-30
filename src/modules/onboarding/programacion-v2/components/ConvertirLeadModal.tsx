@@ -441,6 +441,7 @@ export function ConvertirLeadModal({
         usuario,
         sedeFallbackId,
         conductorExistente,
+        origen: 'programacion',
       })
 
       if (avisoCarpeta) showWarning('Documentos de Drive', avisoCarpeta)

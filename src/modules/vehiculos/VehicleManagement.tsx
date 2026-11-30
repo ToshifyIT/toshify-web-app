@@ -133,6 +133,9 @@ function fechaHoraArgentina(): { fecha: string; hora: string } {
 type PestanaVehiculo = 'basica' | 'tecnico' | 'estado' | 'seguro' | 'adicional'
 
 /** Pestañas de Editar vehículo, agrupadas por categoría. */
+/** URL Documentación: vacía o un link https (evita que se guarden valores como "[]"). */
+const urlDocumentacionInvalida = (url?: string | null) => !!url?.trim() && !/^https:\/\//i.test(url.trim())
+
 const PESTANAS_VEHICULO: TabsBarItem<PestanaVehiculo>[] = [
   { id: 'basica', label: 'Básica', icon: Car },
   { id: 'tecnico', label: 'Combustible y técnico', icon: Fuel },
@@ -451,7 +454,7 @@ export function VehicleManagement() {
           .from('vehiculos')
           .select(`
             id, patente, provisoria, marca, modelo, anio, color, kilometraje_actual, kilometraje_geotab, kilometraje_geotab_updated_at, estado_id, created_at,
-            drive_folder_id, drive_folder_url, url_documentacion, gnc, telepase, titular, grupo_flota, categoria,
+            url_documentacion, gnc, telepase, titular, grupo_flota, categoria,
             cantidad_llaves, lugar_radicacion, vencimiento_seguro, guia_responsable, cobertura,
             vto_vtv_aplica, vto_vtv_fecha, vto_gnc_aplica, vto_gnc_fecha, vto_matafuego_aplica, vto_matafuego_fecha,
             vehiculos_estados (id, codigo, descripcion),
@@ -675,6 +678,11 @@ export function VehicleManagement() {
       return
     }
 
+    if (urlDocumentacionInvalida(formData.url_documentacion)) {
+      showError('URL Documentación', 'Tiene que ser el link de la carpeta de Drive (empieza con https://)')
+      return
+    }
+
     setSaving(true)
     try {
       const { data: { user } } = await supabase.auth.getUser()
@@ -739,7 +747,7 @@ export function VehicleManagement() {
             notas: formData.notas || null,
             gnc: formData.gnc || false,
             telepase: formData.telepase || false,
-            url_documentacion: formData.url_documentacion || null,
+            url_documentacion: formData.url_documentacion?.trim() || null,
             sede_id: formData.sede_id,
             grupo_flota: formData.grupo_flota || null,
             categoria: formData.categoria || null,
@@ -827,7 +835,7 @@ export function VehicleManagement() {
           notas: formData.notas || null,
           gnc: formData.gnc || false,
           telepase: formData.telepase || false,
-          url_documentacion: formData.url_documentacion || null,
+          url_documentacion: formData.url_documentacion?.trim() || null,
           created_by: user?.id,
           created_by_name: profile?.full_name || 'Sistema',
           sede_id: formData.sede_id,
@@ -957,6 +965,11 @@ export function VehicleManagement() {
         text: `Complete los siguientes campos obligatorios: ${camposFaltantes.join(', ')}`,
         confirmButtonColor: '#ff0033'
       })
+      return
+    }
+
+    if (urlDocumentacionInvalida(formData.url_documentacion)) {
+      showError('URL Documentación', 'Tiene que ser el link de la carpeta de Drive (empieza con https://)')
       return
     }
 
@@ -1092,7 +1105,7 @@ export function VehicleManagement() {
           // notas: no se pisa; la mantiene la bitácora (sql/vehiculos_notas.sql)
           gnc: formData.gnc || false,
           telepase: formData.telepase || false,
-          url_documentacion: formData.url_documentacion || null,
+          url_documentacion: formData.url_documentacion?.trim() || null,
           sede_id: formData.sede_id || null,
           grupo_flota: formData.grupo_flota || null,
           categoria: formData.categoria || null,
@@ -1377,7 +1390,8 @@ export function VehicleManagement() {
         tipo_titular: '' as 'persona' | 'empresa' | '',
         titular_id: '',
         notas: fullVehiculo.notas || '',
-        url_documentacion: (fullVehiculo as any).url_documentacion || (fullVehiculo as any).documentos_urls || '',
+        // Solo url_documentacion: documentos_urls es una lista y, vacía, se guardaba como "[]"
+        url_documentacion: (fullVehiculo as any).url_documentacion || '',
         sede_id: (fullVehiculo as any).sede_id || '',
         grupo_flota: (fullVehiculo as any).grupo_flota || '',
         categoria: (fullVehiculo as any).categoria || '',
@@ -2334,7 +2348,8 @@ export function VehicleManagement() {
         id: 'acciones',
         header: 'Acciones',
         cell: ({ row }) => {
-          const folderUrl = (row.original as any).drive_folder_url || (row.original as any).url_documentacion
+          // Carpeta del vehículo: url_documentacion
+          const folderUrl = (row.original as any).url_documentacion
 
           const handleFolderClick = () => {
             if (folderUrl) window.open(folderUrl, '_blank')
@@ -2474,7 +2489,6 @@ export function VehicleManagement() {
         'Vto GNC': v.vto_gnc_aplica ? `Sí${v.vto_gnc_fecha ? ' — ' + fmtFecha(v.vto_gnc_fecha) : ''}` : 'No',
         'Vto Matafuego': v.vto_matafuego_aplica ? `Sí${v.vto_matafuego_fecha ? ' — ' + fmtFecha(v.vto_matafuego_fecha) : ''}` : 'No',
         'URL Documentación': v.url_documentacion || '',
-        'Drive Folder URL': v.drive_folder_url || '',
         'Notas': v.notas || '',
         'Creado por': v.created_by_name || '',
         'Fecha Creación': fmtFechaHora(v.created_at),
@@ -3665,7 +3679,7 @@ export function VehicleManagement() {
             )}
             </div>
             {(() => {
-              const folderUrl = (selectedVehiculo as any).drive_folder_url || (selectedVehiculo as any).url_documentacion
+              const folderUrl = (selectedVehiculo as any).url_documentacion
               return (
                 <div className="modal-footer veh-detail-footer">
                   {folderUrl ? (

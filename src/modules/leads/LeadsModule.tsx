@@ -2397,6 +2397,7 @@ export function LeadsModule() {
         usuario: profile?.full_name || 'Sistema',
         sedeFallbackId: sedeActual?.id,
         conductorExistente,
+        origen: 'leads',
       })
 
       if (esFusion) Alerta.close()
@@ -2466,6 +2467,7 @@ export function LeadsModule() {
         usuario: profile?.full_name || 'Sistema',
         sedeFallbackId: sedeActual?.id,
         conductorExistente: c,
+        origen: 'leads',
       })
       showSuccess('Conductor reactivado', `${lead.nombre_completo || 'El lead'} quedó como Reingreso`)
       if (res.avisoCarpeta) showWarning('Documentos de Drive', res.avisoCarpeta)

@@ -265,10 +265,8 @@ app.post('/api/create-drive-folder', async (req, res) => {
     const supabaseEnabled = !!(supabaseUrl && serviceKey)
     const tabla = tipo === 'vehiculo' ? 'vehiculos' : 'conductores'
     const recordId = tipo === 'vehiculo' ? vehiculoId : conductorId
-    // Conductores escribe en url_documentacion (campo unificado con leads convertidos)
-    // Vehículos sigue usando drive_folder_url + drive_folder_id
-    const tieneFolderId = tipo === 'vehiculo'
-    const conductorFolderField = 'url_documentacion'
+    // Conductores y vehículos guardan el link en url_documentacion (vehículos dejó de usar
+    // drive_folder_url / drive_folder_id: sql/vehiculos_quitar_drive_folder.sql)
 
     // 1) Drive es la fuente de verdad: buscar carpeta con mismo nombre dentro del parent
     const drive = getDriveService(true)
@@ -295,11 +293,7 @@ app.post('/api/create-drive-folder', async (req, res) => {
               'Content-Type': 'application/json',
               Prefer: 'return=minimal'
             },
-            body: JSON.stringify(
-              tieneFolderId
-                ? { drive_folder_id: existing.id, drive_folder_url: existing.webViewLink }
-                : { [conductorFolderField]: existing.webViewLink }
-            )
+            body: JSON.stringify({ url_documentacion: existing.webViewLink })
           })
         } catch (dbErr) {
           console.warn('[create-drive-folder] No se pudo persistir URL existente:', dbErr.message)
@@ -338,11 +332,7 @@ app.post('/api/create-drive-folder', async (req, res) => {
             'Content-Type': 'application/json',
             Prefer: 'return=minimal'
           },
-          body: JSON.stringify(
-            tieneFolderId
-              ? { drive_folder_id: folder.id, drive_folder_url: folder.webViewLink }
-              : { [conductorFolderField]: folder.webViewLink }
-          )
+          body: JSON.stringify({ url_documentacion: folder.webViewLink })
         })
       } catch (dbErr) {
         console.warn('[create-drive-folder] No se pudo persistir URL nueva:', dbErr.message)

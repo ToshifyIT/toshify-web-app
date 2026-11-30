@@ -74,7 +74,12 @@ export interface ParametrosConversion {
    * dialogo u otro. `undefined` = que lo busque esta funcion.
    */
   conductorExistente?: Record<string, unknown> | null
+  /** Pantalla desde donde se convierte: queda en `leads.convertido_desde`. */
+  origen: OrigenConversion
 }
+
+/** Desde dónde se convirtió el lead (sql/leads_convertido_desde.sql). */
+export type OrigenConversion = 'leads' | 'programacion'
 
 export interface ResultadoConversion {
   conductorId: string
@@ -271,7 +276,7 @@ export async function convertirLeadAConductor(
 async function convertirLeadAConductorSinFreno(
   params: ParametrosConversion
 ): Promise<ResultadoConversion> {
-  const { lead, catalogos, usuario, sedeFallbackId } = params
+  const { lead, catalogos, usuario, sedeFallbackId, origen } = params
   const { estadosLicencia, tiposLicencia, nacionalidades, estadosCiviles, categoriasLicencia } = catalogos
 
   const conductorExistente =
@@ -612,12 +617,14 @@ async function convertirLeadAConductorSinFreno(
           proceso: reactivado ? PROCESO_REINGRESO : PROCESO_YA_ERA_CONDUCTOR,
           estado_de_lead: reactivado ? PROCESO_REINGRESO : 'Conductor',
           usuario: usuario || 'Sistema',
+          convertido_desde: origen,
         }
         : {
           proceso: 'Convertido',
           estado_de_lead: 'Conductor',
           fecha_convertido: new Date().toLocaleString('sv-SE', { timeZone: 'America/Argentina/Buenos_Aires' }).replace(' ', 'T'),
           usuario: usuario || 'Sistema',
+          convertido_desde: origen,
         },
     ).eq('id', lead.id)
 
