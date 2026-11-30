@@ -273,6 +273,11 @@ export interface MedidaCalle {
 export interface ParejasCalle {
   /** Leads ya procesados: para ellos vale lo medido por calle, no la estimación. */
   procesados: Set<string>
+  /**
+   * lead_id -> cuándo se midió (ms). Los conductores creados después no están en
+   * la medición: para ellos se usa la estimación (ver mejorPareja).
+   */
+  procesadoEn: Map<string, number>
   /** lead_id -> conductor_id -> recorrido por calle (40 min o menos). */
   conductoresPorLead: Map<string, Map<string, MedidaCalle>>
 }
@@ -281,9 +286,9 @@ export interface ParejasCalle {
 export async function cargarParejasCalle(dias = 30): Promise<ParejasCalle> {
   const desde = haceDias(dias)
   const [procesadas, filas] = await Promise.all([
-    leerTodo<{ lead_id: string }>((a, b) => supabase
+    leerTodo<{ lead_id: string; procesado_en: string }>((a, b) => supabase
       .from('leads_rutas_procesadas')
-      .select('lead_id')
+      .select('lead_id, procesado_en')
       .eq('estado', 'listo')
       .gte('procesado_en', desde)
       .order('lead_id')
@@ -303,7 +308,11 @@ export async function cargarParejasCalle(dias = 30): Promise<ParejasCalle> {
     if (!m) conductoresPorLead.set(f.lead_id, (m = new Map()))
     m.set(f.otro_id, { km: Number(f.distancia_km), minutos: f.tiempo_minutos })
   }
-  return { procesados: new Set(procesadas.map((p) => p.lead_id)), conductoresPorLead }
+  return {
+    procesados: new Set(procesadas.map((p) => p.lead_id)),
+    procesadoEn: new Map(procesadas.map((p) => [p.lead_id, new Date(p.procesado_en).getTime()])),
+    conductoresPorLead,
+  }
 }
 
 /** Otros leads a 40 min o menos por calle de un lead (en las dos direcciones). */

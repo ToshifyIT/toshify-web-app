@@ -39,6 +39,8 @@ export interface ConductorSinCompanero {
   vehiculoId: string | null
   /** Agente responsable del auto (vehiculos.guia_responsable), si está cargado. */
   responsable: string | null
+  /** Alta del conductor (ms): si es posterior a la medición por calle del lead, no está medido. */
+  creadoEn: number | null
 }
 
 export type NivelPareja = 'cerca' | 'posible'
@@ -77,6 +79,7 @@ type FilaAsignacion = {
       zona: string | null
       direccion_lat: number | null
       direccion_lng: number | null
+      created_at: string | null
     } | null
   }[] | null
 }
@@ -88,7 +91,7 @@ export async function cargarConductoresSinCompanero(aplicarFiltroSede: AplicarFi
       vehiculos ( patente${conResponsable ? ', guia_responsable' : ''} ),
       asignaciones_conductores (
         horario, estado,
-        conductores ( id, nombres, apellidos, zona, direccion_lat, direccion_lng )
+        conductores ( id, nombres, apellidos, zona, direccion_lat, direccion_lng, created_at )
       )
     `))
     .in('estado', ['activo', 'activa'])
@@ -121,6 +124,7 @@ export async function cargarConductoresSinCompanero(aplicarFiltroSede: AplicarFi
       patente: a.vehiculos?.patente || '',
       vehiculoId: a.vehiculo_id,
       responsable: a.vehiculos?.guia_responsable ?? null,
+      creadoEn: c.created_at ? new Date(c.created_at).getTime() : null,
     })
   }
   return resultado
@@ -144,6 +148,11 @@ export function mejorPareja(
    * Con esto, sólo cuentan los conductores que dan 40 min o menos por calle.
    */
   porCalle?: Map<string, { km: number; minutos: number }> | null,
+  /**
+   * Cuándo se midió el lead por calle (ms). Un conductor dado de alta después no
+   * entró en esa medición: en vez de descartarlo se usa la estimación.
+   */
+  procesadoEn?: number | null,
 ): ParejaLead | null {
   if (!coordsValidas(lead.latitud, lead.longitud)) return null
   const punto = { lat: Number(lead.latitud), lng: Number(lead.longitud) }
@@ -152,22 +161,20 @@ export function mejorPareja(
   const candidatos: OpcionPareja[] = []
   for (const c of conductores) {
     if (!turnosComplementarios(turnoLead, c.turnoOcupado)) continue
-    let km: number
-    let minutos: number
-    if (porCalle) {
-      const medida = porCalle.get(c.conductorId)
-      if (!medida) continue
-      km = medida.km
-      minutos = medida.minutos
-    } else {
-      km = haversineKm(punto.lat, punto.lng, c.lat, c.lng)
-      minutos = minutosEstimados(km)
+    const medida = porCalle?.get(c.conductorId)
+    // Sin medida por calle: si el lead ya se midió, sólo se estima a los conductores
+    // creados después (los de antes que no están dieron más de 40 min por calle).
+    if (porCalle && !medida) {
+      const altaPosterior = procesadoEn != null && c.creadoEn != null && c.creadoEn > procesadoEn
+      if (!altaPosterior) continue
     }
+    const km = medida ? medida.km : haversineKm(punto.lat, punto.lng, c.lat, c.lng)
+    const minutos = medida ? medida.minutos : minutosEstimados(km)
     if (minutos > UMBRAL_MINUTOS_MAX) continue
     candidatos.push({
       conductor: c, km, minutos,
       nivel: minutos <= UMBRAL_MINUTOS_DEFAULT ? 'cerca' : 'posible',
-      fuente: porCalle ? 'calle' : 'estimado',
+      fuente: medida ? 'calle' : 'estimado',
     })
   }
   if (candidatos.length === 0) return null
@@ -308,7 +315,8 @@ export function activarPaginacionOpciones(popup: HTMLElement): void {
  */
 export function htmlOpcionesPareja(p: ParejaLead | null, leadId: string, leadsCerca: LeadCercaHtml[] = []): string {
   const candidatos = p?.candidatos ?? []
-  const porCalle = p ? p.fuente === 'calle' : true
+  // Con alguna fila estimada (conductor nuevo en un lead medido) se aclara el "~"
+  const porCalle = candidatos.every(o => o.fuente === 'calle')
 
   const filasConductores = candidatos.map(o => {
     const c = o.conductor

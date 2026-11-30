@@ -1819,7 +1819,7 @@ export function LeadsModule() {
       const porCalle = parejasCalle?.procesados.has(lead.id)
         ? (parejasCalle.conductoresPorLead.get(lead.id) ?? new Map())
         : null
-      const pareja = mejorPareja(lead, disponibles, porCalle)
+      const pareja = mejorPareja(lead, disponibles, porCalle, parejasCalle?.procesadoEn.get(lead.id))
       if (pareja) map.set(lead.id, pareja)
     }
     return map
