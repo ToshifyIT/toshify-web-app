@@ -27,6 +27,9 @@ import {
 import { estadoMonotributo } from '../../../leads/monotributo'
 import { alertasLicencia, CATEGORIAS_LICENCIA_LEAD, clasesDeLicencia, licenciaSiNo, normalizarLicenciaAlGuardar } from '../../../leads/licenciaLead'
 import { PARENTESCOS_EMERGENCIA } from '../../../leads/contactoEmergencia'
+import { GUIAS_ACTIVOS } from '../../../leads/guias'
+import { useConductoresEmbajador } from '../../../../hooks/useConductoresEmbajador'
+import { ConductorAutocomplete } from '../../../../components/ui/ConductorAutocomplete'
 import { AlertasLicencia } from '../../../leads/components/AlertasLicencia'
 import type { Lead } from '../../../../types/leads.types'
 import {
@@ -103,7 +106,7 @@ const PESTANAS: TabsBarItem<Pestana>[] = [
 function pestanaDeFaltante(texto: string): Pestana {
   if (/tel[eé]fono|email|direcci[oó]n|emergencia/i.test(texto)) return 'contacto'
   if (/licencia|obtenci[oó]n|categor[ií]a|vencimiento/i.test(texto)) return 'licencia'
-  if (/experiencia|cochera/i.test(texto)) return 'operativo'
+  if (/experiencia|cochera|capit[aá]n|referido|embajador/i.test(texto)) return 'operativo'
   if (/documentaci[oó]n|drive/i.test(texto)) return 'documentacion'
   return 'personal'
 }
@@ -168,6 +171,8 @@ export function ConvertirLeadModal({
   const [error, setError] = useState<string | null>(null)
   const [lead, setLead] = useState<Lead | null>(null)
   const [catalogos, setCatalogos] = useState<CatalogosConversion>(CATALOGO_VACIO)
+  // Conductores para elegir el Embajador (si el lead es referido)
+  const embajadores = useConductoresEmbajador()
   const [sedes, setSedes] = useState<Array<{ id: string; nombre: string }>>([])
 
   // Se trae la ficha COMPLETA del lead: la conversion mapea muchos campos que
@@ -219,25 +224,9 @@ export function ConvertirLeadModal({
     setLead((prev) => (prev ? ({ ...prev, [campo]: valor } as Lead) : prev))
   }
 
-  // El link de Drive NO se exige aca: si viene vacio, la conversion crea la
-  // carpeta sola (createLeadDriveFolder) y la guarda en el lead y en el
-  // conductor. El boton "Convertir" del modulo Leads lo sigue pidiendo.
-  const faltantesBase = useMemo(
-    () => (lead ? validarCamposConversion(lead, { exigirLinkDrive: false }) : []),
-    [lead]
-  )
-
-  /**
-   * Estado y tipo de licencia NO los exige la conversion, pero si este modal:
-   * alimentan `licencia_estado_id` / `licencia_tipo_id` del conductor y sin
-   * ellos el conductor nace con la ficha a medias.
-   */
-  const faltantes = useMemo(() => {
-    const extra: string[] = []
-    if (lead && !lead.estado_licencia?.trim()) extra.push('Estado de licencia')
-    if (lead && !lead.tipo_licencia?.trim()) extra.push('Tipo de licencia')
-    return [...faltantesBase, ...extra]
-  }, [faltantesBase, lead])
+  // Mismos obligatorios que el botón "Convertir" del módulo Leads (link de Drive,
+  // estado y tipo de licencia incluidos): ver validarCamposConversion.
+  const faltantes = useMemo(() => (lead ? validarCamposConversion(lead) : []), [lead])
 
   /**
    * Errores de FORMATO, campo por campo. Distinto de `faltantes`: esto mira
@@ -316,6 +305,9 @@ export function ConvertirLeadModal({
       tipo_licencia: texto(l.tipo_licencia),
       experiencia_previa: texto(l.experiencia_previa),
       cochera: texto(l.cochera),
+      entrevistador_asignado: texto(l.entrevistador_asignado),
+      referido: l.referido ?? null,
+      embajador_id: l.referido === true ? l.embajador_id || null : null,
       url_folder: texto(l.url_folder),
       datos_de_emergencia: texto(l.datos_de_emergencia ?? l.contacto_de_emergencia),
       telefono_emergencia: texto(l.telefono_emergencia),
@@ -345,7 +337,7 @@ export function ConvertirLeadModal({
       'vencimiento_licencia', 'categoria_licencia', 'categoria_licencia_otra', 'fecha_categoria_licencia',
       'fecha_licencia_b1', 'fecha_licencia_d1',
       'estado_licencia', 'tipo_licencia',
-      'experiencia_previa', 'cochera', 'url_folder',
+      'experiencia_previa', 'cochera', 'entrevistador_asignado', 'referido', 'embajador_id', 'url_folder',
       'datos_de_emergencia', 'telefono_emergencia', 'parentesco_emergencia', 'direccion_emergencia',
     ]
     for (const c of campos) {
@@ -802,7 +794,45 @@ export function ConvertirLeadModal({
                 <Campo label="Experiencia previa" obligatorio>
                   <input style={inputStyle} value={lead.experiencia_previa || ''} onChange={(e) => set('experiencia_previa', e.target.value)} />
                 </Campo>
-              
+                <Campo label="Capitán" obligatorio>
+                  <select style={inputStyle} value={lead.entrevistador_asignado || ''} onChange={(e) => set('entrevistador_asignado', e.target.value)}>
+                    <option value="">Seleccionar...</option>
+                    {/* Guía que ya no está en la lista: se conserva como opción */}
+                    {lead.entrevistador_asignado &&
+                      !GUIAS_ACTIVOS.some((g) => g.toLowerCase() === (lead.entrevistador_asignado || '').trim().toLowerCase()) && (
+                        <option value={lead.entrevistador_asignado}>{lead.entrevistador_asignado}</option>
+                      )}
+                    {GUIAS_ACTIVOS.map((g) => (
+                      <option key={g} value={g}>{g}</option>
+                    ))}
+                  </select>
+                </Campo>
+                <Campo label="Referido" obligatorio>
+                  <select
+                    style={inputStyle}
+                    value={lead.referido === true ? 'Si' : lead.referido === false ? 'No' : ''}
+                    onChange={(e) => {
+                      const referido = e.target.value === 'Si' ? true : e.target.value === 'No' ? false : null
+                      set('referido', referido)
+                      // Sin referido no hay embajador
+                      if (!referido) set('embajador_id', null)
+                    }}
+                  >
+                    <option value="">Seleccionar...</option>
+                    <option value="Si">Si</option>
+                    <option value="No">No</option>
+                  </select>
+                </Campo>
+                {lead.referido === true && (
+                  <Campo label="Embajador (quién lo refirió)" obligatorio>
+                    <ConductorAutocomplete
+                      value={lead.embajador_id || ''}
+                      onChange={(v) => set('embajador_id', v || null)}
+                      options={embajadores.opciones}
+                      placeholder={embajadores.loading ? 'Cargando conductores...' : 'Escribí nombre o DNI...'}
+                    />
+                  </Campo>
+                )}
               </div>
                   </>
                 )}
@@ -810,16 +840,13 @@ export function ConvertirLeadModal({
                   <>
                     <div style={tituloSeccion}>Documentación</div>
                     <div style={{ display: 'grid', gap: '14px' }}>
-                <Campo label="Link de Documentación (Drive)" error={errores.url_folder}>
+                <Campo label="Link de Documentación (Drive)" obligatorio error={errores.url_folder}>
                   <input
                     style={inputStyle}
                     placeholder="https://drive.google.com/..."
                     value={lead.url_folder || ''}
                     onChange={(e) => set('url_folder', e.target.value)}
                   />
-                  <span style={{ fontSize: '11px', color: 'var(--text-secondary)' }}>
-                    Opcional. Si lo dejás vacío, la carpeta se crea automáticamente al convertir.
-                  </span>
                 </Campo>
                     </div>
                   </>

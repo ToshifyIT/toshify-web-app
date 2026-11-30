@@ -91,7 +91,7 @@ function calcularEdad(fechaNac: string): number | undefined {
   return edad >= 0 ? edad : undefined
 }
 
-export function LeadWizard({ formData, setFormData, onSave, onCancel, saving = false, errors = {}, estadosCiviles = [], nacionalidades = [], guias = [], estados = [] }: LeadWizardProps) {
+export function LeadWizard({ formData, setFormData, onSave, onCancel, saving = false, errors = {}, estadosLicencia = [], tiposLicencia = [], estadosCiviles = [], nacionalidades = [], guias = [], estados = [] }: LeadWizardProps) {
   const [currentStep, setCurrentStep] = useState(1)
   const { sedes } = useSede()
   const embajadores = useConductoresEmbajador()
@@ -282,7 +282,10 @@ export function LeadWizard({ formData, setFormData, onSave, onCancel, saving = f
       ...faltantesEmergenciaLead(formData),
     ].filter(Boolean) as string[],
     3: [
-      ...faltantesLicencia(formData), !lleno(formData.experiencia_previa) && 'Experiencia previa',
+      ...faltantesLicencia(formData),
+      tieneLicencia && !lleno(formData.estado_licencia) && 'Estado de licencia',
+      tieneLicencia && !lleno(formData.tipo_licencia) && 'Tipo de licencia',
+      !lleno(formData.experiencia_previa) && 'Experiencia previa',
       !lleno(formData.url_folder) && 'Link de documentación',
     ].filter(Boolean) as string[],
     4: [!lleno(formData.cochera) && 'Cochera'].filter(Boolean) as string[],
@@ -737,6 +740,33 @@ export function LeadWizard({ formData, setFormData, onSave, onCancel, saving = f
                     </div>
                   </div>
                 )}
+                {/* Estado y tipo: obligatorios para pasar a conductor (licencia_estado_id / licencia_tipo_id) */}
+                <div className="lead-wizard-form-group">
+                  <div className="lead-wizard-field">
+                    <label>Estado de licencia <span className="required">*</span></label>
+                    <select value={formData.estado_licencia || ''} onChange={e => updateField('estado_licencia', e.target.value)}>
+                      <option value="">Seleccionar</option>
+                      {formData.estado_licencia && !estadosLicencia.some(o => o.descripcion === formData.estado_licencia) && (
+                        <option value={formData.estado_licencia}>{formData.estado_licencia}</option>
+                      )}
+                      {estadosLicencia.map(o => (
+                        <option key={o.id} value={o.descripcion}>{o.descripcion}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="lead-wizard-field">
+                    <label>Tipo de licencia <span className="required">*</span></label>
+                    <select value={formData.tipo_licencia || ''} onChange={e => updateField('tipo_licencia', e.target.value)}>
+                      <option value="">Seleccionar</option>
+                      {formData.tipo_licencia && !tiposLicencia.some(o => o.descripcion === formData.tipo_licencia) && (
+                        <option value={formData.tipo_licencia}>{formData.tipo_licencia}</option>
+                      )}
+                      {tiposLicencia.map(o => (
+                        <option key={o.id} value={o.descripcion}>{o.descripcion}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
               </>
             )}
             {(formData.categorias_licencia?.length ?? 0) > 0 && (
