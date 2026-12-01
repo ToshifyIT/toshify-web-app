@@ -11,7 +11,7 @@
 /* eslint-disable react-hooks/exhaustive-deps */
 
 import { useState, useEffect, useMemo, useRef, lazy, Suspense, useCallback } from 'react'
-import { X, Calendar, User, ChevronRight, Check, Sun, Moon, Route, Loader2, MapPin, Building2, Map as MapIcon, RotateCcw, ArrowLeftRight, AlertTriangle } from 'lucide-react'
+import { X, Calendar, User, ChevronRight, Check, Sun, Moon, Route, Loader2, MapPin, Building2, Map as MapIcon, RotateCcw, ArrowLeftRight, AlertTriangle, Truck } from 'lucide-react'
 import { supabase } from '../../../../lib/supabase'
 import { useAuth } from '../../../../contexts/AuthContext'
 // Lazy import para que un fallo de Google Maps no tumbe todo el wizard
@@ -41,6 +41,7 @@ import { calcularMinutosEntre, type Coordenada } from '../distanciaParService'
 import { documentoSegunTarifa, permiteAnexo } from '../documentoTarifa'
 import { esConductorInterno } from '../../../../utils/conductorUtils'
 import { formatNumero } from '../../../../utils/format'
+import { RecuperoUbicacionPaso, type PersonaRecupero } from './RecuperoUbicacionPaso'
 
 /**
  * Lead mostrado en la columna informativa del paso 3. Es un subconjunto
@@ -139,6 +140,11 @@ interface ProgramacionData {
   // Devolución de vehículo
   devolucion_vehiculo: boolean
   ultimo_dia_cobro: 'dia_entrega' | 'fecha_baja' | 'sin_cobro' | ''
+  // Recupero de vehículo: Toshify va a buscar el auto (sql/recuperos_vehiculos.sql)
+  recupero_vehiculo: boolean
+  recupero_direccion: string
+  recupero_lat: number | null
+  recupero_lng: number | null
   // Cambio de vehículo
   cambio_vehiculo: boolean
   // Propietario (razon_social del grupo de flota)
@@ -394,6 +400,10 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
         distancia_nocturno: editData.distancia_nocturno || '',
         devolucion_vehiculo: editData.devolucion_vehiculo ?? false,
         ultimo_dia_cobro: editData.ultimo_dia_cobro || '',
+        recupero_vehiculo: editData.recupero_vehiculo ?? editData.tipo_asignacion === 'recupero_vehiculo',
+        recupero_direccion: editData.recupero_direccion || '',
+        recupero_lat: editData.recupero_lat ?? null,
+        recupero_lng: editData.recupero_lng ?? null,
         cambio_vehiculo: editData.cambio_vehiculo ?? false,
         propietario: editData.propietario || '',
         tipo_tarifa: (editData.tipo_tarifa || 'antigua') as TipoTarifa,
@@ -449,6 +459,10 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
     distancia_nocturno: '',
     devolucion_vehiculo: false,
     ultimo_dia_cobro: '',
+    recupero_vehiculo: false,
+    recupero_direccion: '',
+    recupero_lat: null,
+    recupero_lng: null,
     cambio_vehiculo: false,
     propietario: '',
     tipo_tarifa: 'antigua' as TipoTarifa,
@@ -467,6 +481,12 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
    * precarga del mapa daba por hecho. Corre UNA sola vez: si despues el
    * operador vuelve al paso 0 y elige otra sede, no se la pisa.
    */
+  // Devolución y recupero comparten el camino: el auto sale de la asignación, la
+  // operación queda fija y no generan documento. Cambia el tipo que se guarda.
+  const esRecupero = formData.recupero_vehiculo
+  const esSalidaVehiculo = formData.devolucion_vehiculo || formData.recupero_vehiculo
+  const tipoSalida: TipoAsignacion = esRecupero ? 'recupero_vehiculo' : 'devolucion_vehiculo'
+
   const sedeAutocompletadaRef = useRef(false)
   useEffect(() => {
     if (!esPrecargaMapa || sedeAutocompletadaRef.current) return
@@ -1215,6 +1235,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
       // de la asignacion activa del vehiculo de origen (comportamiento actual).
       modalidad: tipo === 'turno' ? 'turno' : '',
       devolucion_vehiculo: false,
+      recupero_vehiculo: false,
       cambio_vehiculo: tipo === 'cambio',
       vehiculo_id: '',
       vehiculo_patente: '',
@@ -1248,7 +1269,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
 
   const handleNext = async () => {
     // Step 1: Validate modalidad (devolución y cambio_vehiculo no requieren modalidad previa, se detecta del vehículo)
-    if (step === 1 && !formData.modalidad && !formData.devolucion_vehiculo && !formData.cambio_vehiculo) {
+    if (step === 1 && !formData.modalidad && !esSalidaVehiculo && !formData.cambio_vehiculo) {
       showError('Error', 'Debes seleccionar una modalidad')
       return
     }
@@ -1273,15 +1294,15 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
       setLoading(true)
       const idsDelVehiculo = await loadConductoresDelVehiculo(formData.vehiculo_id)
 
-      // Si es devolución, auto-setear tipo de asignación y documento N/A (no genera documentos)
-      if (formData.devolucion_vehiculo) {
+      // Si es devolución o recupero, auto-setear tipo de asignación y documento N/A (no genera documentos)
+      if (esSalidaVehiculo) {
         setFormData(prev => ({
           ...prev,
-          tipo_asignacion_cargo: 'devolucion_vehiculo' as TipoAsignacion,
+          tipo_asignacion_cargo: tipoSalida,
           documento_cargo: 'na' as TipoDocumento,
-          tipo_asignacion_diurno: prev.conductor_diurno_id ? 'devolucion_vehiculo' as TipoAsignacion : prev.tipo_asignacion_diurno,
+          tipo_asignacion_diurno: prev.conductor_diurno_id ? tipoSalida : prev.tipo_asignacion_diurno,
           documento_diurno: prev.conductor_diurno_id ? 'na' as TipoDocumento : prev.documento_diurno,
-          tipo_asignacion_nocturno: prev.conductor_nocturno_id ? 'devolucion_vehiculo' as TipoAsignacion : prev.tipo_asignacion_nocturno,
+          tipo_asignacion_nocturno: prev.conductor_nocturno_id ? tipoSalida : prev.tipo_asignacion_nocturno,
           documento_nocturno: prev.conductor_nocturno_id ? 'na' as TipoDocumento : prev.documento_nocturno,
         }))
       }
@@ -1300,6 +1321,13 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
       }
 
       setLoading(false)
+
+      // Recupero: los conductores salen de la asignación activa y no se eligen,
+      // así que se pasa directo a Detalles
+      if (esRecupero) {
+        setStep(4)
+        return
+      }
     }
 
     // Step 3: Validate conductores segun modalidad
@@ -1341,7 +1369,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
   }
 
   const handleBack = () => {
-    setStep(step - 1)
+    setStep(step === 4 && esRecupero ? 2 : step - 1)
   }
 
   const handleSelectModality = (modalidad: 'turno' | 'a_cargo') => {
@@ -1469,7 +1497,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
         const slotsDelMapa = slotsDelMapaRef.current
         // Si es devolución o cambio de vehículo, solo traer conductores activos (no los dados de baja/completados)
         const conductoresAsigRaw = asigData.asignaciones_conductores || []
-        const conductoresAsig = (formData.devolucion_vehiculo || formData.cambio_vehiculo)
+        const conductoresAsig = (esSalidaVehiculo || formData.cambio_vehiculo)
           ? conductoresAsigRaw.filter((c: any) => c.estado === 'asignado' || c.estado === 'activo')
           : conductoresAsigRaw
 
@@ -1483,12 +1511,12 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
 
         // Si es devolución o cambio de vehículo y la modalidad aún no fue seteada, usar la modalidad real del vehículo
         const modalidadVehiculo: 'turno' | 'a_cargo' = asigData.horario === 'todo_dia' ? 'a_cargo' : 'turno'
-        if ((formData.devolucion_vehiculo || formData.cambio_vehiculo) && !formData.modalidad && modalidadVehiculo) {
+        if ((esSalidaVehiculo || formData.cambio_vehiculo) && !formData.modalidad && modalidadVehiculo) {
           setFormData(prev => ({ ...prev, modalidad: modalidadVehiculo }))
         }
 
         // Determinar la modalidad efectiva para la comparación
-        const modalidadSeleccionada = ((formData.devolucion_vehiculo || formData.cambio_vehiculo) && !formData.modalidad)
+        const modalidadSeleccionada = ((esSalidaVehiculo || formData.cambio_vehiculo) && !formData.modalidad)
           ? modalidadVehiculo
           : formData.modalidad
 
@@ -1650,8 +1678,8 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
           updates.distancia_nocturno = pairTiempo
         }
         // Si ya está marcada devolución o cambio de vehículo, auto-setear tipo_asignacion y documento
-        if (prev.devolucion_vehiculo) {
-          updates.tipo_asignacion_diurno = 'devolucion_vehiculo'
+        if (prev.devolucion_vehiculo || prev.recupero_vehiculo) {
+          updates.tipo_asignacion_diurno = prev.recupero_vehiculo ? 'recupero_vehiculo' : 'devolucion_vehiculo'
           updates.documento_diurno = 'na'
         } else if (prev.cambio_vehiculo && esConductorDelVehiculoOrigen(conductorId)) {
           // Quien se suma desde otro vehiculo no cambia de auto: queda vacio
@@ -1693,8 +1721,8 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
           updates.distancia_nocturno = pairTiempo
         }
         // Si ya está marcada devolución o cambio de vehículo, auto-setear tipo_asignacion y documento
-        if (prev.devolucion_vehiculo) {
-          updates.tipo_asignacion_nocturno = 'devolucion_vehiculo'
+        if (prev.devolucion_vehiculo || prev.recupero_vehiculo) {
+          updates.tipo_asignacion_nocturno = prev.recupero_vehiculo ? 'recupero_vehiculo' : 'devolucion_vehiculo'
           updates.documento_nocturno = 'na'
         } else if (prev.cambio_vehiculo && esConductorDelVehiculoOrigen(conductorId)) {
           // Quien se suma desde otro vehiculo no cambia de auto: queda vacio
@@ -1861,7 +1889,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
    * En devolución queda siempre fijo.
    */
   const asignacionBloqueada = (tipoCandidato: TipoCandidatoV2 | '', slot: SlotConductor) =>
-    formData.devolucion_vehiculo || (formData.cambio_vehiculo && !seSumaEnCambio(slot) && tipoCandidato !== 'nuevo')
+    esSalidaVehiculo || (formData.cambio_vehiculo && !seSumaEnCambio(slot) && tipoCandidato !== 'nuevo')
 
   /** Cambio de vehículo: al pasar a Nuevo sugiere Entrega de auto; al salir de Nuevo vuelve a Cambio de auto. */
   const asignacionPorCandidatoEnCambio = (tipo: TipoCandidatoV2 | ''): { asignacion: TipoAsignacion; documento: TipoDocumento } =>
@@ -1891,7 +1919,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
     // Auto-detectar tipo de candidato siempre (incluso en devolución/cambio)
     // Solo setear defaults de asignación/documento si NO es devolución ni cambio (esos ya tienen sus defaults del paso 2)
     async function autoDetectarTipos() {
-      const isDevolucionOCambio = formData.devolucion_vehiculo || formData.cambio_vehiculo
+      const isDevolucionOCambio = esSalidaVehiculo || formData.cambio_vehiculo
       const updates: any = {}
       let changed = false
 
@@ -2070,6 +2098,12 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
   const validateSubmitFields = (): string | null => {
     if (!formData.fecha_cita) return 'Debes seleccionar una fecha de cita'
 
+    // Recupero: no hay candidato, documento ni zona; sí hace falta saber dónde está el auto
+    if (esRecupero) {
+      if (!formData.recupero_direccion.trim()) return 'Indicá dónde está el vehículo (domicilio del conductor u otra dirección)'
+      return null
+    }
+
     if (formData.modalidad === 'a_cargo') {
       if (!formData.conductor_id && !formData.lead_cargo_id) return null
       if (!formData.tipo_candidato_cargo) return 'Debes seleccionar el tipo de candidato'
@@ -2198,6 +2232,15 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
         observaciones: formData.observaciones || null,
         devolucion_vehiculo: formData.devolucion_vehiculo || false,
         cambio_vehiculo: formData.cambio_vehiculo || false,
+        // Recupero: dónde está el auto. Al Enviar se copia al recupero (crear_recupero)
+        ...(esRecupero
+          ? {
+              recupero_vehiculo: true,
+              recupero_direccion: formData.recupero_direccion.trim(),
+              recupero_lat: formData.recupero_lat,
+              recupero_lng: formData.recupero_lng,
+            }
+          : {}),
         ultimo_dia_cobro: formData.devolucion_vehiculo ? (formData.ultimo_dia_cobro || null) : null,
         propietario: formData.propietario || '',
         tipo_tarifa: formData.tipo_tarifa || 'antigua'
@@ -2332,7 +2375,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
         }
 
         // Si es devolucion, no mostrar vehiculos disponibles (solo los que estan en uso)
-        if (formData.devolucion_vehiculo && v.disponibilidad === 'disponible') {
+        if (esSalidaVehiculo && v.disponibilidad === 'disponible') {
           return false
         }
 
@@ -2361,14 +2404,14 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
           if (a.id === formData.vehiculo_id) return -1
           if (b.id === formData.vehiculo_id) return 1
         }
-        const prioridad: Record<string, number> = (formData.devolucion_vehiculo || formData.cambio_vehiculo)
+        const prioridad: Record<string, number> = (esSalidaVehiculo || formData.cambio_vehiculo)
           ? { 'ocupado': 0, 'turno_diurno_libre': 0, 'turno_nocturno_libre': 0, 'programacion_pendiente': 1, 'programado': 2, 'disponible': 3 }
           : { 'disponible': 0, 'turno_diurno_libre': 1, 'turno_nocturno_libre': 1, 'ocupado': 2, 'programacion_pendiente': 3, 'programado': 4 }
         const prioA = prioridad[a.disponibilidad] ?? 99
         const prioB = prioridad[b.disponibilidad] ?? 99
         return prioA - prioB
       })
-  }, [vehicles, vehicleSearch, vehicleAvailabilityFilter, vehicleGncFilter, isEditMode, formData.vehiculo_id, formData.devolucion_vehiculo])
+  }, [vehicles, vehicleSearch, vehicleAvailabilityFilter, vehicleGncFilter, isEditMode, formData.vehiculo_id, esSalidaVehiculo])
 
   // Obtener conductores seleccionados (buscar en lista o crear objeto temporal con datos del form)
   // Helper para badge de disponibilidad de vehículo (usado en Step 2 normal y cambio)
@@ -2465,6 +2508,14 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
 
   // Modo TURNO o CARGO
   const isTurnoMode = formData.modalidad === 'turno'
+
+  // Recupero: quiénes tienen el auto (solo conductores, un lead nunca tuvo vehículo)
+  const personasRecupero: PersonaRecupero[] = isTurnoMode
+    ? [
+        ...(formData.conductor_diurno_id ? [{ id: formData.conductor_diurno_id, nombre: formData.conductor_diurno_nombre, turno: 'Diurno' as const }] : []),
+        ...(formData.conductor_nocturno_id ? [{ id: formData.conductor_nocturno_id, nombre: formData.conductor_nocturno_nombre, turno: 'Nocturno' as const }] : []),
+      ]
+    : formData.conductor_id ? [{ id: formData.conductor_id, nombre: formData.conductor_nombre, turno: 'A cargo' as const }] : []
 
   // --- Extracted drag & drop handlers ---
   const handleDragOver = (e: React.DragEvent<HTMLDivElement>) => {
@@ -2664,6 +2715,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
     cambio_auto: 'anexo',
     asignacion_companero: 'na',
     devolucion_vehiculo: 'na',
+    recupero_vehiculo: 'na',
     entrega_auto: 'carta_oferta',
     actualizacion_carta_oferta: 'carta_oferta',
   }
@@ -2699,7 +2751,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
     const updates: Record<string, unknown> = { [campoTarifa]: tarifa }
 
     // Devolución y cambio de vehículo tienen su propia operación: no se tocan.
-    const operacionFija = formData.devolucion_vehiculo || (formData.cambio_vehiculo && !seSumaEnCambio(slot))
+    const operacionFija = esSalidaVehiculo || (formData.cambio_vehiculo && !seSumaEnCambio(slot))
     if (!operacionFija && tarifa === 'nueva' && persona?.tieneAsignacionActiva && persona?.tieneTarifaAntiguaActiva) {
       updates[campoAsig] = 'actualizacion_carta_oferta'
       updates[campoDoc] = 'carta_oferta'
@@ -3970,11 +4022,35 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
           border-radius: var(--radius-md) !important;
           font-size: 12px !important;
         }
+        .wizard-container .wizard-content .time-input-display {
+          height: 32px;
+          box-sizing: border-box;
+          padding: 0 10px;
+          border: 1px solid var(--border-primary);
+          border-radius: var(--radius-md);
+          background: var(--modal-bg);
+        }
+        .wizard-container .wizard-content .time-input-display .time-value {
+          font-size: 12px;
+          font-weight: 400;
+          font-family: inherit;
+          color: var(--text-primary);
+        }
         .wizard-container .wizard-content textarea { font-size: 12px !important; padding: 8px 10px !important; border-width: 1px !important; }
         .wizard-container .wizard-content label { font-size: 11px; }
 
         /* Paso Tipo */
         .wizard-container .modality-card { padding: 22px 18px; }
+        .wizard-container .tipo-paso .modality-grid { gap: 12px; max-width: 760px; }
+        .wizard-container .tipo-paso .modality-grid.tres { grid-template-columns: repeat(3, 1fr); }
+        .wizard-container .tipo-paso .modality-card { padding: 14px 12px; border-radius: 12px; }
+        .wizard-container .tipo-paso .modality-icon { margin-bottom: 8px; }
+        .wizard-container .tipo-paso .modality-title { font-size: 14px; margin-bottom: 4px; }
+        .wizard-container .tipo-paso .modality-description { font-size: 11.5px; line-height: 1.4; }
+        @media (max-width: 640px) {
+          .wizard-container .tipo-paso .modality-grid,
+          .wizard-container .tipo-paso .modality-grid.tres { grid-template-columns: 1fr; }
+        }
         .wizard-container .modality-title { font-size: 15px; }
         .wizard-container .modality-description { font-size: 12px; }
 
@@ -4030,7 +4106,8 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
             // Resumen de lo elegido en cada paso, debajo de su etiqueta (vacio = no se muestra)
             const nombreCorto = (n: string) => n.trim().split(/\s+/).slice(0, 2).join(' ')
             const resumenSede = sedes.find(s => s.id === formData.sede_id)?.nombre || ''
-            const resumenTipo = formData.devolucion_vehiculo ? 'Devolución'
+            const resumenTipo = esRecupero ? 'Recupero'
+              : formData.devolucion_vehiculo ? 'Devolución'
               : formData.cambio_vehiculo ? 'Cambio de vehículo'
               : formData.modalidad === 'turno' ? 'Turno'
               : formData.modalidad === 'a_cargo' ? 'A cargo' : ''
@@ -4085,20 +4162,24 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
 
             <div className={`step-connector ${step > 2 ? 'completed' : ''}`} />
 
-            <div className="step-item">
-              <div className={`step-circle ${step >= 3 ? 'active' : ''} ${step > 3 ? 'completed' : ''}`}>
-                {step > 3 ? <Check size={16} /> : '4'}
-              </div>
-              <span className={`step-label ${step >= 3 ? 'active' : ''} ${step > 3 ? 'completed' : ''}`}>
-                Conductores / Leads
-              </span>
-              {resumen(resumenConductores)}
-            </div>
+            {!esRecupero && (
+              <>
+                <div className="step-item">
+                  <div className={`step-circle ${step >= 3 ? 'active' : ''} ${step > 3 ? 'completed' : ''}`}>
+                    {step > 3 ? <Check size={16} /> : '4'}
+                  </div>
+                  <span className={`step-label ${step >= 3 ? 'active' : ''} ${step > 3 ? 'completed' : ''}`}>
+                    Conductores / Leads
+                  </span>
+                  {resumen(resumenConductores)}
+                </div>
 
-            <div className={`step-connector ${step > 3 ? 'completed' : ''}`} />
+                <div className={`step-connector ${step > 3 ? 'completed' : ''}`} />
+              </>
+            )}
 
             <div className="step-item">
-              <div className={`step-circle ${step >= 4 ? 'active' : ''}`}>5</div>
+              <div className={`step-circle ${step >= 4 ? 'active' : ''}`}>{esRecupero ? '4' : '5'}</div>
               <span className={`step-label ${step >= 4 ? 'active' : ''}`}>Detalles</span>
             </div>
           </div>
@@ -4211,7 +4292,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
 
             {/* Step 1: Tipo */}
             {step === 1 && !esPrecargaMapa && (
-              <div>
+              <div className="tipo-paso">
                 <div className="step-description">
                   <h3>Paso 1: Selecciona el Tipo</h3>
                   <p>Que tipo de programacion sera?</p>
@@ -4219,31 +4300,29 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
 
                 <div className="modality-grid">
                   <div
-                    className={`modality-card ${formData.modalidad === 'turno' && !formData.devolucion_vehiculo ? 'selected' : ''}`}
-                    onClick={() => { handleSelectModality('turno'); setFormData(prev => ({ ...prev, modalidad: 'turno', devolucion_vehiculo: false, cambio_vehiculo: false })) }}
-                    style={{ padding: '20px 16px' }}
+                    className={`modality-card ${formData.modalidad === 'turno' && !esSalidaVehiculo && !formData.cambio_vehiculo ? 'selected' : ''}`}
+                    onClick={() => { handleSelectModality('turno'); setFormData(prev => ({ ...prev, modalidad: 'turno', devolucion_vehiculo: false, recupero_vehiculo: false, cambio_vehiculo: false })) }}
                   >
                     <div className="modality-icon">
-                      <Calendar size={36} />
+                      <Calendar size={26} />
                     </div>
                     <h4 className="modality-title">Turno</h4>
                     <p className="modality-description">Asignacion por jornada (Diurno y/o Nocturno)</p>
                   </div>
 
                   <div
-                    className={`modality-card ${formData.modalidad === 'a_cargo' && !formData.devolucion_vehiculo ? 'selected' : ''}`}
-                    onClick={() => { handleSelectModality('a_cargo'); setFormData(prev => ({ ...prev, modalidad: 'a_cargo', devolucion_vehiculo: false, cambio_vehiculo: false })) }}
-                    style={{ padding: '20px 16px' }}
+                    className={`modality-card ${formData.modalidad === 'a_cargo' && !esSalidaVehiculo && !formData.cambio_vehiculo ? 'selected' : ''}`}
+                    onClick={() => { handleSelectModality('a_cargo'); setFormData(prev => ({ ...prev, modalidad: 'a_cargo', devolucion_vehiculo: false, recupero_vehiculo: false, cambio_vehiculo: false })) }}
                   >
                     <div className="modality-icon">
-                      <User size={36} />
+                      <User size={26} />
                     </div>
                     <h4 className="modality-title">A Cargo</h4>
                     <p className="modality-description">Asignacion permanente a conductor</p>
                   </div>
                 </div>
 
-                <div className="modality-grid" style={{ marginTop: '12px' }}>
+                <div className="modality-grid tres" style={{ marginTop: '12px' }}>
                   <div
                     className={`modality-card ${formData.devolucion_vehiculo ? 'selected' : ''}`}
                     onClick={() => {
@@ -4253,6 +4332,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                         ...prev,
                         modalidad: '',
                         devolucion_vehiculo: true,
+                        recupero_vehiculo: false,
                         cambio_vehiculo: false,
                         // Reset conductores
                         conductor_id: '',
@@ -4269,10 +4349,9 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                         lead_cargo_id: '',
                       }))
                     }}
-                    style={{ padding: '16px 16px' }}
                   >
                     <div className="modality-icon">
-                      <RotateCcw size={32} />
+                      <RotateCcw size={26} />
                     </div>
                     <h4 className="modality-title">Devolución Vehículo</h4>
                     <p className="modality-description">Programar devolución de un vehículo asignado</p>
@@ -4287,6 +4366,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                         ...prev,
                         modalidad: '',
                         devolucion_vehiculo: false,
+                        recupero_vehiculo: false,
                         cambio_vehiculo: true,
                         // Reset vehículo cambio
                         vehiculo_cambio_id: '',
@@ -4307,13 +4387,48 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                         lead_cargo_id: '',
                       }))
                     }}
-                    style={{ padding: '16px 16px' }}
                   >
                     <div className="modality-icon">
-                      <ArrowLeftRight size={32} />
+                      <ArrowLeftRight size={26} />
                     </div>
                     <h4 className="modality-title">Cambio de Vehículo</h4>
                     <p className="modality-description">Cambiar el vehículo asignado a un conductor</p>
+                  </div>
+
+                  <div
+                    className={`modality-card ${esRecupero ? 'selected' : ''}`}
+                    onClick={() => {
+                      // Igual que Devolución: la modalidad sale de la asignación activa del vehículo
+                      setFormData(prev => ({
+                        ...prev,
+                        modalidad: '',
+                        devolucion_vehiculo: false,
+                        recupero_vehiculo: true,
+                        cambio_vehiculo: false,
+                        recupero_direccion: '',
+                        recupero_lat: null,
+                        recupero_lng: null,
+                        // Reset conductores
+                        conductor_id: '',
+                        conductor_nombre: '',
+                        conductor_dni: '',
+                        conductor_diurno_id: '',
+                        conductor_diurno_nombre: '',
+                        conductor_diurno_dni: '',
+                        conductor_nocturno_id: '',
+                        conductor_nocturno_nombre: '',
+                        conductor_nocturno_dni: '',
+                        lead_diurno_id: '',
+                        lead_nocturno_id: '',
+                        lead_cargo_id: '',
+                      }))
+                    }}
+                  >
+                    <div className="modality-icon">
+                      <Truck size={26} />
+                    </div>
+                    <h4 className="modality-title">Recupero de Vehículo</h4>
+                    <p className="modality-description">Ir a buscar el vehículo a un conductor</p>
                   </div>
                 </div>
               </div>
@@ -5466,7 +5581,15 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                   </div>
 
                   {/* Campos por conductor - Modo A CARGO (un solo set) */}
-                  {!isTurnoMode && conductorCargo && (
+                  {esRecupero && (
+                    <RecuperoUbicacionPaso
+                      personas={personasRecupero}
+                      ubicacion={{ direccion: formData.recupero_direccion, lat: formData.recupero_lat, lng: formData.recupero_lng }}
+                      onChange={(u) => setFormData(prev => ({ ...prev, recupero_direccion: u.direccion, recupero_lat: u.lat, recupero_lng: u.lng }))}
+                    />
+                  )}
+
+                  {!esRecupero && !isTurnoMode && conductorCargo && (
                     <div className="conductor-form-card cargo">
                       <h4>{conductorCargo.nombres} {conductorCargo.apellidos}</h4>
                       {avisoNoCambiaAuto('cargo')}
@@ -5477,7 +5600,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                             value={formData.tipo_candidato_cargo}
                             onChange={(e) => {
                               const tipo = e.target.value as TipoCandidatoV2
-                              if (tipo && !formData.devolucion_vehiculo && (!formData.cambio_vehiculo || seSumaEnCambio('cargo'))) {
+                              if (tipo && !esSalidaVehiculo && (!formData.cambio_vehiculo || seSumaEnCambio('cargo'))) {
                                 const defaults = getDefaultsPorCandidato(tipo)
                                 setFormData({ ...formData, tipo_candidato_cargo: tipo, tipo_asignacion_cargo: defaults.asignacion === 'asignacion_companero' ? 'entrega_auto' : defaults.asignacion, documento_cargo: defaults.documento })
                               } else if (formData.cambio_vehiculo && !seSumaEnCambio('cargo')) {
@@ -5509,6 +5632,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                             <option value="cambio_turno">Cambio de turno</option>
                             <option value="actualizacion_carta_oferta">Actualizacion carta oferta</option>
                             {formData.devolucion_vehiculo && <option value="devolucion_vehiculo">Devolucion vehiculo</option>}
+                            {esRecupero && <option value="recupero_vehiculo">Recupero vehiculo</option>}
                           </select>
                         </div>
                       </div>
@@ -5580,7 +5704,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                   )}
 
                   {/* Campos por conductor - Modo TURNO - Diurno */}
-                  {isTurnoMode && conductorDiurno && (
+                  {!esRecupero && isTurnoMode && conductorDiurno && (
                     <div className="conductor-form-card diurno">
                       <h4><Sun size={16} /> Conductor Diurno: {conductorDiurno.nombres} {conductorDiurno.apellidos}</h4>
                       {avisoNoCambiaAuto('diurno')}
@@ -5591,7 +5715,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                             value={formData.tipo_candidato_diurno}
                             onChange={(e) => {
                               const tipo = e.target.value as TipoCandidatoV2
-                              if (tipo && !formData.devolucion_vehiculo && (!formData.cambio_vehiculo || seSumaEnCambio('diurno'))) {
+                              if (tipo && !esSalidaVehiculo && (!formData.cambio_vehiculo || seSumaEnCambio('diurno'))) {
                                 const ajustado = ajustarDefaultsPorAsignacionActiva(formData.conductor_diurno_id, 'diurno', getDefaultsPorCandidato(tipo))
                                 setFormData({ ...formData, tipo_candidato_diurno: tipo, tipo_asignacion_diurno: ajustado.asignacion, documento_diurno: ajustado.documento })
                               } else if (formData.cambio_vehiculo && !seSumaEnCambio('diurno')) {
@@ -5623,6 +5747,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                             <option value="cambio_turno">Cambio de turno</option>
                             <option value="actualizacion_carta_oferta">Actualizacion carta oferta</option>
                             {formData.devolucion_vehiculo && <option value="devolucion_vehiculo">Devolucion vehiculo</option>}
+                            {esRecupero && <option value="recupero_vehiculo">Recupero vehiculo</option>}
                           </select>
                         </div>
                       </div>
@@ -5696,7 +5821,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                   )}
 
                   {/* Campos por conductor - Modo TURNO - Nocturno */}
-                  {isTurnoMode && conductorNocturno && (
+                  {!esRecupero && isTurnoMode && conductorNocturno && (
                     <div className="conductor-form-card nocturno">
                       <h4><Moon size={16} /> Conductor Nocturno: {conductorNocturno.nombres} {conductorNocturno.apellidos}</h4>
                       {avisoNoCambiaAuto('nocturno')}
@@ -5707,7 +5832,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                             value={formData.tipo_candidato_nocturno}
                             onChange={(e) => {
                               const tipo = e.target.value as TipoCandidatoV2
-                              if (tipo && !formData.devolucion_vehiculo && (!formData.cambio_vehiculo || seSumaEnCambio('nocturno'))) {
+                              if (tipo && !esSalidaVehiculo && (!formData.cambio_vehiculo || seSumaEnCambio('nocturno'))) {
                                 const ajustado = ajustarDefaultsPorAsignacionActiva(formData.conductor_nocturno_id, 'nocturno', getDefaultsPorCandidato(tipo))
                                 setFormData({ ...formData, tipo_candidato_nocturno: tipo, tipo_asignacion_nocturno: ajustado.asignacion, documento_nocturno: ajustado.documento })
                               } else if (formData.cambio_vehiculo && !seSumaEnCambio('nocturno')) {
@@ -5742,6 +5867,7 @@ export function ProgramacionAssignmentWizardV2({ onClose, onSuccess, editData, p
                             <option value="cambio_turno">Cambio de turno</option>
                             <option value="actualizacion_carta_oferta">Actualizacion carta oferta</option>
                             {formData.devolucion_vehiculo && <option value="devolucion_vehiculo">Devolucion vehiculo</option>}
+                            {esRecupero && <option value="recupero_vehiculo">Recupero vehiculo</option>}
                           </select>
                         </div>
                       </div>

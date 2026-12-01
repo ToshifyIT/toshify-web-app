@@ -12,6 +12,8 @@ export type TipoAsignacion =
   | 'entrega_auto_cargo'
   | 'cambio_turno'
   | 'devolucion_vehiculo'
+  // Toshify va a buscar el auto (conductor en malos términos): sql/recuperos_vehiculos.sql
+  | 'recupero_vehiculo'
   // Conductor con asignación en tarifa antigua que pasa a la tarifa nueva: firma carta oferta.
   | 'actualizacion_carta_oferta'
 
@@ -302,6 +304,7 @@ export const TIPO_ASIGNACION_LABELS: Record<TipoAsignacion, string> = {
   entrega_auto_cargo: 'Entrega auto a cargo',
   cambio_turno: 'Cambio de turno',
   devolucion_vehiculo: 'Devolución de Vehículo',
+  recupero_vehiculo: 'Recupero de Vehículo',
   actualizacion_carta_oferta: 'Actualización carta oferta'
 }
 

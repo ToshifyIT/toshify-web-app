@@ -34,6 +34,8 @@ import {
 import { StatsGrid } from '../../components/ui/StatsGrid'
 import { EmptyState } from '../../components/ui/EstadosVista'
 import { TIPO_ASIGNACION_LABELS as ETIQUETAS_TIPO_ASIGNACION } from '../../types/onboarding.types'
+import { cargarRecuperos, type Recupero } from './recuperos/recuperoService'
+import { RecuperoModal, type AccionRecupero } from './recuperos/RecuperoModales'
 import './AsignacionesModule.css'
 import { PatenteBadge } from '../../components/ui/PatenteBadge'
 import { RcBadge } from '../../components/ui/RcBadge'
@@ -165,6 +167,8 @@ interface ExpandedAsignacion extends Asignacion {
   conductorCargo: { id: string; nombre: string; confirmado: boolean; cancelado?: boolean } | null
   esDevolucion?: boolean
   devolucionId?: string
+  esRecupero?: boolean
+  recuperoId?: string
 }
 
 /**
@@ -187,6 +191,49 @@ async function mostrarAvisosConfirmacion(textoOk: string, avisos: string[], titu
     confirmButtonText: 'Entendido',
     confirmButtonColor: 'var(--color-primary)',
   })
+}
+
+/**
+ * Recupero de vehículo (sql/recuperos_vehiculos.sql) como fila de la lista, igual que
+ * las devoluciones: pendiente = programado, completado = finalizada.
+ */
+function recuperoComoFila(r: Recupero): Asignacion & Record<string, unknown> {
+  const esTurno = r.conductores.some(c => c.turno === 'diurno' || c.turno === 'nocturno')
+  const estado = r.estado === 'completado' ? 'finalizada' : r.estado === 'cancelado' ? 'cancelada' : 'programado'
+  return {
+    id: r.id,
+    codigo: '',
+    vehiculo_id: r.vehiculo_id,
+    conductor_id: '',
+    fecha_programada: r.fecha_programada,
+    fecha_inicio: r.fecha_recupero || '',
+    fecha_fin: r.fecha_recupero,
+    modalidad: '',
+    horario: esTurno ? 'turno' : 'todo_dia',
+    estado,
+    notas: r.observaciones,
+    created_at: r.created_at,
+    created_by: null,
+    motivo: 'recupero_vehiculo',
+    motivoDetalle: { observaciones: r.observaciones || undefined, programadoPor: r.programado_por || undefined },
+    vehiculos: r.vehiculos ? { patente: r.vehiculos.patente, marca: r.vehiculos.marca, modelo: r.vehiculos.modelo, cobertura: r.vehiculos.cobertura } : undefined,
+    asignaciones_conductores: r.conductores
+      .filter(c => !!c.id)
+      .map(c => ({
+        id: `${r.id}-${c.id}`,
+        conductor_id: c.id as string,
+        estado: 'asignado',
+        horario: c.turno === 'cargo' ? 'todo_dia' : c.turno,
+        confirmado: false,
+        documento: 'NA',
+        conductores: { nombres: c.nombre, apellidos: '', numero_licencia: '' },
+      })),
+    esRecupero: true,
+    recuperoId: r.id,
+    _conductorNombre: r.conductores.map(c => c.nombre).filter(Boolean).join(', '),
+    _programadoPor: r.programado_por,
+    sede_id: r.sede_id || '',
+  }
 }
 
 // Helper: Convierte fecha ISO UTC a string YYYY-MM-DD en zona horaria LOCAL
@@ -340,6 +387,7 @@ const TIPO_ASIGNACION_LABELS: Record<string, string> = {
   entrega_auto_cargo: 'Entrega a cargo',
   cambio_turno: 'Cambio de turno',
   devolucion_vehiculo: 'Devolución',
+  recupero_vehiculo: 'Recupero',
   actualizacion_carta_oferta: 'Actualización carta oferta',
 }
 
@@ -450,6 +498,8 @@ export function AsignacionesModule() {
   const [showWizard, setShowWizard] = useState(false)
   const [showConfirmModal, setShowConfirmModal] = useState(false)
   const [showCancelModal, setShowCancelModal] = useState(false)
+  // Recupero de vehículo: modal abierto (confirmar / reprogramar / cancelar / detalle)
+  const [recuperoAccion, setRecuperoAccion] = useState<{ accion: AccionRecupero; recuperoId: string } | null>(null)
   const [selectedAsignacion, setSelectedAsignacion] = useState<Asignacion | null>(null)
   const [confirmComentarios, setConfirmComentarios] = useState('')
   const [cancelMotivo, setCancelMotivo] = useState('')
@@ -1093,7 +1143,7 @@ export function AsignacionesModule() {
       setLoading(true)
       setError(null)
 
-      const [asignacionesRes, vehiculosRes, conductoresRes, devolucionesRes] = await Promise.all([
+      const [asignacionesRes, vehiculosRes, conductoresRes, devolucionesRes, recuperosData] = await Promise.all([
         // Asignaciones: TODAS (sin filtro de fecha)
         aplicarFiltroSede(supabase
           .from('asignaciones')
@@ -1123,7 +1173,9 @@ export function AsignacionesModule() {
           .from('devoluciones')
           .select('id, vehiculo_id, conductor_nombre, programado_por, fecha_programada, fecha_devolucion, estado, observaciones, created_at, programacion_id, sede_id, vehiculos:vehiculo_id(patente, marca, modelo, cobertura), programaciones_onboarding:programacion_id(conductor_nombre, conductor_diurno_id, conductor_diurno_nombre, conductor_nocturno_id, conductor_nocturno_nombre, documento_diurno, documento_nocturno, tipo_documento, modalidad)'))
           .in('estado', ['pendiente', 'completado'])
-          .order('fecha_programada', { ascending: true })
+          .order('fecha_programada', { ascending: true }),
+        // Recuperos de vehículo (lista vacía si todavía no se corrió el SQL)
+        cargarRecuperos(aplicarFiltroSede),
       ])
 
       if (asignacionesRes.error) throw asignacionesRes.error
@@ -1226,7 +1278,7 @@ export function AsignacionesModule() {
         }
       })
 
-      setAsignaciones([...asignacionesConMotivo, ...devolucionesVirtuales])
+      setAsignaciones([...asignacionesConMotivo, ...devolucionesVirtuales, ...recuperosData.map(recuperoComoFila)])
 
       // Procesar vehículos
       if (vehiculosRes.data) {
@@ -1256,7 +1308,7 @@ export function AsignacionesModule() {
       setLoading(true)
       setError(null)
 
-      const [asigRes, devRes] = await Promise.all([
+      const [asigRes, devRes, recuperosData] = await Promise.all([
         aplicarFiltroSede(supabase
           .from('asignaciones')
           .select(`
@@ -1273,7 +1325,9 @@ export function AsignacionesModule() {
           .from('devoluciones')
           .select('id, vehiculo_id, conductor_nombre, programado_por, fecha_programada, fecha_devolucion, estado, observaciones, created_at, programacion_id, sede_id, vehiculos:vehiculo_id(patente, marca, modelo, cobertura), programaciones_onboarding:programacion_id(conductor_nombre, conductor_diurno_id, conductor_diurno_nombre, conductor_nocturno_id, conductor_nocturno_nombre, documento_diurno, documento_nocturno, tipo_documento, modalidad)'))
           .in('estado', ['pendiente', 'completado'])
-          .order('fecha_programada', { ascending: true })
+          .order('fecha_programada', { ascending: true }),
+        // Recuperos de vehículo (lista vacía si todavía no se corrió el SQL)
+        cargarRecuperos(aplicarFiltroSede),
       ])
 
       if (asigRes.error) throw asigRes.error
@@ -1359,7 +1413,7 @@ export function AsignacionesModule() {
         }
       })
 
-      setAsignaciones([...asignacionesConMotivo, ...devolucionesVirtuales])
+      setAsignaciones([...asignacionesConMotivo, ...devolucionesVirtuales, ...recuperosData.map(recuperoComoFila)])
     } catch (err: any) {
       setError(err.message || 'Error al cargar las asignaciones')
     } finally {
@@ -1851,6 +1905,38 @@ export function AsignacionesModule() {
   const expandedAsignaciones = useMemo<ExpandedAsignacion[]>(() => {
     // Procesar todas las asignaciones filtradas
     const asignacionesProcesadas = filteredAsignaciones.map((asignacion): ExpandedAsignacion => {
+      // Recupero: los conductores vienen guardados en el recupero
+      if ((asignacion as any).esRecupero) {
+        // Los conductores que tenían el auto al programarlo (foto del recupero): se
+        // muestran por turno, igual que una asignación, con su Cabify / DiDi.
+        const conds = asignacion.asignaciones_conductores || []
+        const persona = (horario: string) => {
+          const c = conds.find(x => x.horario === horario)
+          if (!c) return null
+          return {
+            id: c.conductor_id,
+            nombre: `${c.conductores?.nombres || ''} ${c.conductores?.apellidos || ''}`.trim() || 'Sin datos',
+            confirmado: false,
+            cancelado: false,
+          }
+        }
+        return {
+          ...asignacion,
+          esRecupero: true,
+          recuperoId: (asignacion as any).recuperoId,
+          conductoresTurno: asignacion.horario === 'turno'
+            ? { diurno: persona('diurno'), nocturno: persona('nocturno') }
+            : null,
+          conductorCargo: asignacion.horario === 'turno'
+            ? null
+            : persona('todo_dia') || {
+              id: '',
+              nombre: (asignacion as any)._conductorNombre || 'Sin conductor',
+              confirmado: false,
+              cancelado: false,
+            },
+        }
+      }
       // Devoluciones: crear fila virtual - buscar conductor de la asignación activa del vehículo
       if ((asignacion as any).esDevolucion) {
         // Resolver nombre con múltiples niveles de fallback:
@@ -3497,6 +3583,7 @@ export function AsignacionesModule() {
       entrega_auto_cargo: 'Entrega a cargo',
       cambio_turno: 'Cambio de turno',
       devolucion_vehiculo: 'Devolución',
+      recupero_vehiculo: 'Recupero',
       actualizacion_carta_oferta: 'Actualización carta oferta',
     }
     Alerta.fire({
@@ -3539,6 +3626,38 @@ export function AsignacionesModule() {
   }
 
   // Columnas para DataTable - headers simples para usar filtros automáticos
+  // Cuentas Cabify / DiDi por fila. Un recupero no viene de una programación con cuentas:
+  // a cada conductor se le toman las de su asignación en ese auto (la activa o, si ya se
+  // cerró, la última), para que la columna no quede vacía.
+  const cuentasPorFila = useMemo(() => {
+    const mapa = new Map(cuentasPorAsignacion)
+    const reales = asignaciones.filter(a => !(a as any).esRecupero && !(a as any).esDevolucion)
+    const esActiva = (a: Asignacion) => a.estado === 'activa' || a.estado === 'activo'
+    for (const r of asignaciones) {
+      if (!(r as any).esRecupero) continue
+      const delAuto = reales
+        .filter(a => a.vehiculo_id === r.vehiculo_id)
+        .sort((x, y) => Number(esActiva(y)) - Number(esActiva(x)) ||
+          String(y.created_at || '').localeCompare(String(x.created_at || '')))
+      const deConductor = (conductorId: string | undefined): CuentasTurno | undefined => {
+        if (!conductorId) return undefined
+        for (const a of delAuto) {
+          const ac = (a.asignaciones_conductores || []).find(c => c.conductor_id === conductorId)
+          const cuentas = ac ? cuentasPorAsignacion.get(a.id) : undefined
+          if (cuentas) return ac?.horario === 'nocturno' ? cuentas.nocturno : cuentas.diurno
+        }
+        return undefined
+      }
+      const conds = r.asignaciones_conductores || []
+      const id = (horario: string) => conds.find(c => c.horario === horario)?.conductor_id
+      const vacio: CuentasTurno = { cabify: null, didi: null }
+      mapa.set(r.id, r.horario === 'turno'
+        ? { diurno: deConductor(id('diurno')) || vacio, nocturno: deConductor(id('nocturno')) || vacio }
+        : { diurno: deConductor(id('todo_dia')) || vacio, nocturno: vacio })
+    }
+    return mapa
+  }, [asignaciones, cuentasPorAsignacion])
+
   const columns = useMemo<ColumnDef<ExpandedAsignacion, any>[]>(() => [
     {
       accessorFn: (row) => `${row.vehiculos?.patente || ''} ${row.horario === 'todo_dia' ? 'A CARGO' : 'TURNO'}`,
@@ -3602,6 +3721,7 @@ export function AsignacionesModule() {
           entrega_auto_cargo: 'Entrega a cargo',
           cambio_turno: 'Cambio de turno',
           devolucion_vehiculo: 'Devolución',
+          recupero_vehiculo: 'Recupero',
           actualizacion_carta_oferta: 'Actualización carta oferta',
         }
         return row.motivo ? (labels[row.motivo] || row.motivo) : '-'
@@ -3617,6 +3737,7 @@ export function AsignacionesModule() {
           entrega_auto_cargo: 'Entrega a cargo',
           cambio_turno: 'Cambio de turno',
           devolucion_vehiculo: 'Devolución',
+          recupero_vehiculo: 'Recupero',
           // Corto en la tabla para no ensanchar la columna (el detalle muestra el nombre completo)
           actualizacion_carta_oferta: 'Act. carta oferta',
         }
@@ -3721,7 +3842,7 @@ export function AsignacionesModule() {
       enableSorting: false,
       // Texto para la búsqueda / filtro: "Cabify", "DiDi" o "Cabify DiDi" por turno
       accessorFn: (row) => {
-        const c = cuentasPorAsignacion.get(row.id)
+        const c = cuentasPorFila.get(row.id)
         const texto = (conductorId: string | undefined, cuentas: CuentasTurno | undefined) => {
           const apps = appsDelTurno(conductorId ? appsPagoPorConductor.get(conductorId) : undefined, cuentas)
           return [apps?.cabify && 'Cabify', apps?.didi && 'DiDi'].filter(Boolean).join(' ')
@@ -3734,7 +3855,7 @@ export function AsignacionesModule() {
       cell: ({ row }) => {
         const a = row.original
         if (a.esDevolucion) return <span className="text-muted">-</span>
-        const cuentas = cuentasPorAsignacion.get(a.id)
+        const cuentas = cuentasPorFila.get(a.id)
         const filaApps = (conductorId: string | undefined, turno: CuentasTurno | undefined, key: string) => {
           const apps = conductorId
             ? appsDelTurno(appsPagoPorConductor.get(conductorId), turno)
@@ -3973,6 +4094,44 @@ export function AsignacionesModule() {
       header: 'Acciones',
       enableSorting: false,
       cell: ({ row }) => {
+        // Recupero: Confirmar / Reprogramar / Cancelar mientras está pendiente; siempre Ver detalles
+        if (row.original.esRecupero && row.original.recuperoId) {
+          const recuperoId = row.original.recuperoId
+          const pendiente = row.original.estado === 'programado'
+          return (
+            <ActionsMenu
+              actions={[
+                ...(pendiente ? [
+                  {
+                    icon: <CheckCircle size={15} />,
+                    label: 'Confirmar Recupero',
+                    onClick: () => setRecuperoAccion({ accion: 'confirmar', recuperoId }),
+                    disabled: !canEdit,
+                    variant: 'success' as const,
+                  },
+                  {
+                    icon: <Calendar size={15} />,
+                    label: 'Reprogramar',
+                    onClick: () => setRecuperoAccion({ accion: 'reprogramar', recuperoId }),
+                    disabled: !canEdit,
+                  },
+                  {
+                    icon: <XCircle size={15} />,
+                    label: 'Cancelar',
+                    onClick: () => setRecuperoAccion({ accion: 'cancelar', recuperoId }),
+                    disabled: !canEdit,
+                    variant: 'warning' as const,
+                  },
+                ] : []),
+                {
+                  icon: <Eye size={15} />,
+                  label: 'Ver detalles',
+                  onClick: () => setRecuperoAccion({ accion: 'detalle', recuperoId }),
+                },
+              ]}
+            />
+          )
+        }
         const esDevolucion = row.original.esDevolucion || row.original.motivo === 'devolucion_vehiculo'
         // Verificar si todos los conductores tienen documento N/A (no hay nada que generar)
         const todosDocNA = (() => {
@@ -4078,7 +4237,7 @@ export function AsignacionesModule() {
         return <ActionsMenu actions={actions} />
       }
     }
-  ], [canEdit, isAdmin, capitanPorVehiculo, capitanPorConductor, cuentasPorAsignacion, appsPagoPorConductor, vehiculosRC, primerasAsignaciones])
+  ], [canEdit, isAdmin, capitanPorVehiculo, capitanPorConductor, cuentasPorFila, appsPagoPorConductor, vehiculosRC, primerasAsignaciones])
 
   return (
     <div className="asig-module">
@@ -4392,6 +4551,17 @@ export function AsignacionesModule() {
             </div>
           </div>
         </div>
+      )}
+
+      {recuperoAccion && (
+        <RecuperoModal
+          accion={recuperoAccion.accion}
+          recuperoId={recuperoAccion.recuperoId}
+          sedeId={sedeActualId}
+          puedeEditar={canEdit}
+          onClose={() => setRecuperoAccion(null)}
+          onCambio={() => loadAsignaciones()}
+        />
       )}
 
       {/* Modal de Visualización */}
