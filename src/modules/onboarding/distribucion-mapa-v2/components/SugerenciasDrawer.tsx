@@ -16,6 +16,7 @@ import { colorEntidad } from './colores'
 import type { EntidadMapa, ParSugerido } from '../types'
 import { clavePersona, formatKm, formatTiempoPar, LABEL_TURNO, turnoDeEntidad } from '../utils'
 import { UMBRAL_MINUTOS_MAX, UMBRAL_MINUTOS_MIN } from '../emparejamientoService'
+import { formatFecha } from '../../../../utils/format'
 
 interface Props {
   base: EntidadMapa | null
@@ -569,6 +570,14 @@ function ExtremoTarjeta({
           )}
         </div>
         <div style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 1 }}>{meta}</div>
+        {/* Lead: cuándo se creó y su capitán (si tiene) */}
+        {entidad.tipo === 'lead' && (entidad.creadoEn || entidad.guia) && (
+          <div style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2 }}>
+            {entidad.creadoEn && <>Creado: <b style={{ color: 'var(--text-secondary)' }}>{formatFecha(entidad.creadoEn)}</b></>}
+            {entidad.creadoEn && entidad.guia && ' · '}
+            {entidad.guia && <>Capitán: <b style={{ color: 'var(--text-secondary)' }}>{entidad.guia}</b></>}
+          </div>
+        )}
         {mostrarCompanero && entidad.tipo === 'conductor' && entidad.estadoCompanero === 'con_companero' && (
           <div style={{ fontSize: 10, color: 'var(--text-tertiary)', marginTop: 2 }}>
             {/* Sin nombre si el compañero no está entre los cargados (p. ej. otra sede) */}

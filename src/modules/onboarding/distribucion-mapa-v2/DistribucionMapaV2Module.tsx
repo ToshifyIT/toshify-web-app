@@ -75,7 +75,7 @@ import {
   UMBRAL_MINUTOS_DEFAULT,
   UMBRAL_MINUTOS_MAX,
 } from './emparejamientoService'
-import { coincideBusqueda, coordsValidas, mismaPersona, turnoLeadATurno, turnoConductor } from './utils'
+import { coincideBusqueda, coordsValidas, mismaPersona, soloDigitos, turnoLeadATurno, turnoConductor } from './utils'
 import type {
   EntidadMapa,
   ParSugerido,
@@ -495,7 +495,17 @@ export function DistribucionMapaV2Module() {
     () => enriquecer(conductoresCrudos),
     [conductoresCrudos, enriquecer]
   )
-  const leads = useMemo(() => enriquecer(leadsCrudos), [leadsCrudos, enriquecer])
+  // Una persona con registro de conductor y de lead se muestra solo como conductor: su lead
+  // (mismo DNI, o en estado "Conductor" porque ya se convirtió) no entra al mapa. Así los
+  // filtros de conductores (p. ej. "Sin compañero") no dejan pasar al lead en su lugar.
+  const leads = useMemo(() => {
+    const dnisConductor = new Set(conductoresCrudos.map((c) => soloDigitos(c.documento)).filter(Boolean))
+    return enriquecer(leadsCrudos.filter((l) => {
+      if ((l.estadoLead || '').trim().toLowerCase() === 'conductor') return false
+      const dni = soloDigitos(l.documento)
+      return !dni || !dnisConductor.has(dni)
+    }))
+  }, [leadsCrudos, conductoresCrudos, enriquecer])
 
   /** Celdas que hacen falta para la gente cargada. */
   const celdasNecesarias = useMemo(() => {
