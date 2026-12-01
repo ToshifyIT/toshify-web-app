@@ -5,6 +5,7 @@ import { GoogleMap, Marker, Polygon } from '@react-google-maps/api'
 import type { Lead, VerificacionDocumentos } from '../../../types/leads.types'
 import { TabsBar, type TabsBarItem } from '../../../components/ui/TabsBar'
 import { GOOGLE_MAPS_SCRIPT_URL } from '../../../lib/googleMaps'
+import { supabase } from '../../../lib/supabase'
 import { useConductoresEmbajador } from '../../../hooks/useConductoresEmbajador'
 import { clasificarMotivoDesinteres } from '../leadMotivos'
 import { estadoMonotributo } from '../monotributo'
@@ -151,8 +152,97 @@ function ListaObservaciones({ items }: { items: string[] }) {
   )
 }
 
+type FuenteLectura = 'gemini' | 'python' | 'pospuesto' | 'repetido' | 'error' | 'anterior'
+
+/** Etiqueta de cada forma de lectura del bot (leads_documentos_lecturas.fuente). */
+const FUENTES_LECTURA: Record<FuenteLectura, { label: string; color: string; titulo: string }> = {
+  gemini: { label: '✨ Gemini', color: '#7C3AED', titulo: 'Leído con Gemini (IA, con costo)' },
+  python: { label: '🐍 Python', color: 'var(--color-success)', titulo: 'Leído con Python (sin costo)' },
+  pospuesto: { label: '⏳ Espera Gemini', color: 'var(--color-warning)', titulo: 'Python no pudo leer todo: se lee con Gemini cuando haya cupo' },
+  repetido: { label: '♻️ Repetido', color: 'var(--text-tertiary)', titulo: 'Copia de otro archivo: se usó la lectura del otro' },
+  error: { label: '⚠️ Error', color: 'var(--color-danger)', titulo: 'No se pudo leer' },
+  anterior: { label: 'Anterior', color: 'var(--text-tertiary)', titulo: 'Leído antes del control por archivo' },
+}
+const ORDEN_FUENTES: FuenteLectura[] = ['gemini', 'python', 'pospuesto', 'repetido', 'error', 'anterior']
+
+interface ArchivoLeido {
+  nombre: string
+  fuentes: FuenteLectura[]
+  /** Última lectura con Gemini, si la hubo. */
+  geminiEn: string | null
+}
+
+/**
+ * Cómo leyó el bot cada archivo de la carpeta. Un mismo archivo puede tener varias
+ * filas (una por tipo de documento que se buscó en él): se juntan por nombre.
+ */
+function useArchivosLeidos(leadId: string): ArchivoLeido[] | null {
+  const [archivos, setArchivos] = useState<ArchivoLeido[] | null>(null)
+  useEffect(() => {
+    let activo = true
+    setArchivos(null)
+    supabase
+      .from('leads_documentos_lecturas')
+      .select('nombre, fuente, leido_en')
+      .eq('lead_id', leadId)
+      .eq('prueba', false)
+      .then(({ data, error }) => {
+        if (!activo) return
+        // Sin la tabla (p. ej. modo demo) la tarjeta simplemente no se muestra
+        if (error) {
+          console.error('[Leads] No se pudieron leer las lecturas de documentos:', error)
+          setArchivos([])
+          return
+        }
+        const porNombre = new Map<string, ArchivoLeido>()
+        for (const f of (data || []) as { nombre: string; fuente: FuenteLectura; leido_en: string | null }[]) {
+          let a = porNombre.get(f.nombre)
+          if (!a) porNombre.set(f.nombre, (a = { nombre: f.nombre, fuentes: [], geminiEn: null }))
+          if (!a.fuentes.includes(f.fuente)) a.fuentes.push(f.fuente)
+          if (f.fuente === 'gemini' && f.leido_en && (!a.geminiEn || f.leido_en > a.geminiEn)) a.geminiEn = f.leido_en
+        }
+        const lista = [...porNombre.values()]
+        for (const a of lista) {
+          a.fuentes.sort((x, y) => ORDEN_FUENTES.indexOf(x) - ORDEN_FUENTES.indexOf(y))
+          // Ya leído con Gemini: lo que antes esperaba a Gemini quedó resuelto
+          if (a.fuentes.includes('gemini')) a.fuentes = a.fuentes.filter(x => x !== 'pospuesto')
+        }
+        setArchivos(lista.sort((x, y) => x.nombre.localeCompare(y.nombre)))
+      })
+    return () => { activo = false }
+  }, [leadId])
+  return archivos
+}
+
+function TarjetaArchivosLeidos({ leadId }: { leadId: string }) {
+  const archivos = useArchivosLeidos(leadId)
+  if (!archivos?.length) return null
+  const conGemini = archivos.filter(a => a.fuentes.includes('gemini')).length
+  return (
+    <Tarjeta titulo={`Lectura de archivos (${conGemini} de ${archivos.length} con Gemini)`}>
+      {archivos.map(a => (
+        <div key={a.nombre} className="lead-detail-item lead-detail-item--largo">
+          <span className="lead-detail-item-label" style={{ wordBreak: 'break-word' }}>{a.nombre}</span>
+          <span className="lead-detail-item-value" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'baseline' }}>
+            {a.fuentes.map(f => (
+              <span key={f} title={FUENTES_LECTURA[f].titulo} style={{ fontWeight: 600, fontSize: '12px', color: FUENTES_LECTURA[f].color }}>
+                {FUENTES_LECTURA[f].label}
+              </span>
+            ))}
+            {a.geminiEn && (
+              <span style={{ fontSize: '11px', color: 'var(--text-tertiary)' }}>
+                {formatFechaHora(a.geminiEn, { segundos: false })}
+              </span>
+            )}
+          </span>
+        </div>
+      ))}
+    </Tarjeta>
+  )
+}
+
 /** Pestaña "Verificación documentos": qué encontró el bot en la carpeta de Drive del lead. */
-function VerificacionDocumentosVista({ verificacion }: { verificacion: VerificacionDocumentos | null | undefined }) {
+function VerificacionDocumentosVista({ leadId, verificacion }: { leadId: string; verificacion: VerificacionDocumentos | null | undefined }) {
   if (!verificacion?.documentos) {
     return (
       <Tarjeta titulo="Verificación documentos">
@@ -209,6 +299,7 @@ function VerificacionDocumentosVista({ verificacion }: { verificacion: Verificac
           </div>
         ) : null}
       </Tarjeta>
+      <TarjetaArchivosLeidos leadId={leadId} />
     </>
   )
 }
@@ -650,7 +741,7 @@ export function LeadDetailView({ lead, onEdit, onConvert, zonasRestringidas = []
           </>
         )}
 
-        {pestana === 'verificacion' && <VerificacionDocumentosVista verificacion={lead.verificacion_documentos} />}
+        {pestana === 'verificacion' && <VerificacionDocumentosVista leadId={lead.id} verificacion={lead.verificacion_documentos} />}
 
         {pestana === 'operativo' && (
           <Tarjeta titulo="Datos operativos">
