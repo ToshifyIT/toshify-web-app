@@ -44,6 +44,7 @@ import {
   Moon,
   ArrowLeftRight,
   Edit2,
+  MapPin,
 } from 'lucide-react'
 import { type ColumnDef } from '@tanstack/react-table'
 import { DataTable } from '../../../components/ui/DataTable/DataTable'
@@ -77,6 +78,8 @@ import {
   type EstadoCuentaApp,
 } from '../../leads/cuentasApps'
 import { AvisoLeadsPendientes, type LeadPendiente } from './components/AvisoLeadsPendientes'
+import { crearRecupero } from '../../asignaciones/recuperos/recuperoService'
+import { AddressAutocomplete } from '../../../components/ui/AddressAutocomplete'
 import { calcularMinutosEntre, tieneCoordenadas, type Coordenada } from './distanciaParService'
 import { documentoSegunTarifa, permiteAnexo } from './documentoTarifa'
 import { esConductorInterno } from '../../../utils/conductorUtils'
@@ -94,6 +97,7 @@ const TIPO_ASIGNACION_LABELS: Record<string, string> = {
   entrega_auto_cargo: 'Entrega auto a cargo',
   cambio_turno: 'Cambio de turno',
   devolucion_vehiculo: 'Devolución vehículo',
+  recupero_vehiculo: 'Recupero vehículo',
   actualizacion_carta_oferta: 'Actualización carta oferta'
 }
 
@@ -296,6 +300,64 @@ export function ProgramacionV2Module() {
   }, [enviandoEntrega])
   const [error, setError] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<'pendientes' | 'historico'>('pendientes')
+  // Recupero: el capitán es el del vehículo (vehiculos.guia_responsable o, si el auto
+  // no tiene, el de alguno de sus conductores), no quien hizo la programación, que
+  // puede ser Eugenia, Karen o Alejandro. Por id de programación.
+  const [capitanRecupero, setCapitanRecupero] = useState<Record<string, string>>({})
+  useEffect(() => {
+    const recuperos = [...programaciones, ...programacionesHistorico]
+      .filter(p => p.tipo_asignacion === 'recupero_vehiculo')
+    if (recuperos.length === 0) return
+    let cancelado = false
+    const cargar = async () => {
+      try {
+        const idsVehiculos = [...new Set(recuperos.map(p => p.vehiculo_entregar_id).filter(Boolean))] as string[]
+        const idsConductores = [...new Set(recuperos.flatMap(p =>
+          [p.conductor_id, p.conductor_diurno_id, p.conductor_nocturno_id]).filter(Boolean))] as string[]
+        const [vehs, conds] = await Promise.all([
+          idsVehiculos.length
+            ? (supabase.from('vehiculos') as any).select('id, guia_responsable').in('id', idsVehiculos)
+            : Promise.resolve({ data: [], error: null }),
+          idsConductores.length
+            ? (supabase.from('conductores') as any).select('id, guia').in('id', idsConductores)
+            : Promise.resolve({ data: [], error: null }),
+        ])
+        if (vehs.error) throw vehs.error
+        if (conds.error) throw conds.error
+        const delAuto = new Map<string, string>()
+        for (const v of (vehs.data || []) as { id: string; guia_responsable: string | null }[]) {
+          if (v.guia_responsable?.trim()) delAuto.set(v.id, v.guia_responsable.trim())
+        }
+        const delConductor = new Map<string, string>()
+        for (const c of (conds.data || []) as { id: string; guia: string | null }[]) {
+          if (c.guia?.trim()) delConductor.set(c.id, c.guia.trim())
+        }
+        const resultado: Record<string, string> = {}
+        for (const p of recuperos) {
+          const capitan = (p.vehiculo_entregar_id && delAuto.get(p.vehiculo_entregar_id)) ||
+            [p.conductor_id, p.conductor_diurno_id, p.conductor_nocturno_id]
+              .map(id => (id ? delConductor.get(id) : undefined))
+              .find(Boolean)
+          if (capitan) resultado[p.id] = capitan
+        }
+        if (!cancelado) setCapitanRecupero(resultado)
+      } catch (err) {
+        console.error('No se pudo cargar el capitán de los vehículos a recuperar:', err)
+      }
+    }
+    cargar()
+    return () => { cancelado = true }
+  }, [programaciones, programacionesHistorico])
+
+  const esRecuperoProg = (p: ProgramacionOnboardingCompleta) => p.tipo_asignacion === 'recupero_vehiculo'
+  /** Capitán que se muestra y por el que se filtra: en un recupero, el del vehículo. */
+  const capitanDe = (p: ProgramacionOnboardingCompleta): string | null =>
+    esRecuperoProg(p) ? capitanRecupero[p.id] || null : p.created_by_name || null
+  const tituloCapitan = (p: ProgramacionOnboardingCompleta) =>
+    esRecuperoProg(p)
+      ? `Capitán del vehículo. Programó: ${p.created_by_name || 'sin dato'}`
+      : p.created_by_name || 'Quién hizo la programación'
+  const sinDatoRecupero = <span className="prog-sin-conductor">-</span>
   
   // Filtro activo por stat card
   // Stats cards ocultas temporalmente
@@ -318,6 +380,8 @@ export function ProgramacionV2Module() {
 
   // Modal edicion rapida
   const [showQuickEdit, setShowQuickEdit] = useState(false)
+  // Recupero: dónde está el auto, editable desde Editar antes de Enviar
+  const [ubicacionRecuperoEdicion, setUbicacionRecuperoEdicion] = useState<{ direccion: string; lat: number | null; lng: number | null }>({ direccion: '', lat: null, lng: null })
   const [quickEditData, setQuickEditData] = useState<Partial<ProgramacionOnboardingCompleta> & { vehiculo_id?: string }>({})
   const [savingQuickEdit, setSavingQuickEdit] = useState(false)
   const [vehiculosDisponibles, setVehiculosDisponibles] = useState<Array<{ id: string; patente: string; marca: string; modelo: string; gnc?: boolean }>>([])
@@ -1116,6 +1180,24 @@ export function ProgramacionV2Module() {
       }
     } catch { /* se usan los de la fila */ }
 
+    setUbicacionRecuperoEdicion({ direccion: '', lat: null, lng: null })
+    if (prog.tipo_asignacion === 'recupero_vehiculo') {
+      try {
+        const { data: ub, error: ubError } = await (supabase.from('programaciones_onboarding') as any)
+          .select('recupero_direccion, recupero_lat, recupero_lng')
+          .eq('id', prog.id)
+          .single()
+        if (ubError) throw ubError
+        setUbicacionRecuperoEdicion({
+          direccion: ub?.recupero_direccion || '',
+          lat: ub?.recupero_lat ?? null,
+          lng: ub?.recupero_lng ?? null,
+        })
+      } catch (err) {
+        console.error('No se pudo leer la ubicación del recupero:', err)
+      }
+    }
+
     setEditingProgramacion(prog)
     // Inicializar búsquedas con valores actuales como fallback visual
     // (si el ID no resuelve en la lista, el input muestra estos valores).
@@ -1288,6 +1370,35 @@ export function ProgramacionV2Module() {
 
     setSavingQuickEdit(true)
     try {
+      // Recupero: solo cita, ubicación y observaciones. El vehículo y sus conductores
+      // no se cambian acá (los conductores salen de la asignación activa del auto).
+      if (esRecuperoProg(editingProgramacion)) {
+        if (!quickEditData.fecha_cita || !quickEditData.hora_cita) {
+          showError('Faltan datos', 'Completá la fecha y la hora del recupero')
+          return
+        }
+        if (!ubicacionRecuperoEdicion.direccion.trim()) {
+          showError('Faltan datos', 'Indicá dónde está el vehículo')
+          return
+        }
+        const { error } = await (supabase.from('programaciones_onboarding') as any)
+          .update({
+            fecha_cita: quickEditData.fecha_cita,
+            hora_cita: quickEditData.hora_cita,
+            observaciones: quickEditData.observaciones,
+            recupero_direccion: ubicacionRecuperoEdicion.direccion.trim(),
+            recupero_lat: ubicacionRecuperoEdicion.lat,
+            recupero_lng: ubicacionRecuperoEdicion.lng,
+          })
+          .eq('id', editingProgramacion.id)
+        if (error) throw error
+        await loadProgramaciones()
+        setShowQuickEdit(false)
+        setEditingProgramacion(null)
+        showSuccess('Guardado', 'Recupero actualizado')
+        return
+      }
+
       const isTurno = editingProgramacion.modalidad === 'turno'
 
       // Buscar datos del vehiculo seleccionado
@@ -1865,6 +1976,51 @@ export function ProgramacionV2Module() {
     }
   }
 
+  // Enviar recupero: queda pendiente en Asignaciones. Hasta que se confirme ahí no
+  // cambia nada (el auto sigue En uso). Ver sql/recuperos_vehiculos.sql.
+  const handleEnviarRecupero = async (prog: ProgramacionOnboardingCompleta) => {
+    if (!prog.vehiculo_entregar_id) {
+      showError('Error', 'La programación no tiene vehículo asignado')
+      return
+    }
+    const esc = (t: string) => t.replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch] as string))
+    const conductores = [prog.conductor_diurno_nombre, prog.conductor_nocturno_nombre, prog.conductor_nombre]
+      .map(n => (n || '').trim())
+      .filter(Boolean)
+    const result = await Alerta.fire({
+      title: 'Crear Recupero',
+      html: `
+        <div style="text-align: left; font-size: 14px;">
+          <p><strong>Vehículo:</strong> ${esc(prog.vehiculo_entregar_patente || 'N/A')}</p>
+          ${conductores.length > 0 ? `<p><strong>Conductores:</strong> ${esc(conductores.join(', '))}</p>` : ''}
+          <p><strong>Fecha:</strong> ${prog.fecha_cita ? formatFecha(prog.fecha_cita) : 'Hoy'} ${esc(prog.hora_cita?.substring(0, 5) || '')}</p>
+          <p style="margin-top: 10px; color: #6B7280; font-size: 12px;">
+            Queda pendiente en Asignaciones. El vehículo sigue En uso hasta que se confirme el recupero.
+          </p>
+        </div>
+      `,
+      icon: 'question',
+      showCancelButton: true,
+      confirmButtonColor: '#10B981',
+      confirmButtonText: 'Crear Recupero',
+      cancelButtonText: 'Cancelar',
+      width: 440,
+    })
+    if (!result.isConfirmed) return
+
+    setEnviandoEntrega(true)
+    try {
+      await crearRecupero(prog.id)
+      setProgramaciones(prev => prev.filter(p => p.id !== prog.id))
+      showSuccess('Recupero creado', `${prog.vehiculo_entregar_patente || ''} quedó pendiente en Asignaciones`)
+    } catch (err) {
+      console.error('No se pudo crear el recupero:', err)
+      showError('No se pudo crear el recupero', err instanceof Error ? err.message : 'Error al crear el recupero')
+    } finally {
+      setEnviandoEntrega(false)
+    }
+  }
+
   // Enviar a entrega - Crear asignacion
   /**
    * Turnos de esta programacion que todavia estan ocupados por un LEAD.
@@ -1959,6 +2115,10 @@ export function ProgramacionV2Module() {
     // Si es devolución, usar flujo separado
     if (prog.tipo_asignacion === 'devolucion_vehiculo') {
       return handleEnviarDevolucion(prog)
+    }
+    // Recupero: crea el recupero pendiente en Asignaciones (no genera asignación ni documentos)
+    if (prog.tipo_asignacion === 'recupero_vehiculo') {
+      return handleEnviarRecupero(prog)
     }
 
     // ANTES que cualquier otra validacion: si un turno lo ocupa un lead, hay
@@ -2610,6 +2770,15 @@ export function ProgramacionV2Module() {
       cell: ({ row }) => {
         const prog = row.original
 
+        // Recupero: el tipo es fijo (cambiarlo dejaría la programación a medias)
+        if (prog.tipo_asignacion === 'recupero_vehiculo') {
+          return (
+            <span className="prog-inline-select tipo-asignacion recupero_vehiculo" style={{ cursor: 'default', border: 'none' }}>
+              Recupero
+            </span>
+          )
+        }
+
         // Para TURNO: mostrar 2 selects (diurno y nocturno)
         if (prog.modalidad === 'turno') {
           const tipoD = prog.tipo_asignacion_diurno || prog.tipo_asignacion || ''
@@ -2704,10 +2873,10 @@ export function ProgramacionV2Module() {
     {
       id: 'capitan',
       header: 'Capitán',
-      accessorFn: (row) => primerNombre(row.created_by_name) || 'Sin dato',
+      accessorFn: (row) => primerNombre(capitanDe(row)) || 'Sin dato',
       cell: ({ row }) => (
-        <span className="prog-capitan" title={row.original.created_by_name || 'Quién hizo la programación'}>
-          {primerNombre(row.original.created_by_name) || '-'}
+        <span className="prog-capitan" title={tituloCapitan(row.original)}>
+          {primerNombre(capitanDe(row.original)) || '-'}
         </span>
       )
     },
@@ -2716,6 +2885,7 @@ export function ProgramacionV2Module() {
       header: 'Documento',
       cell: ({ row }) => {
         const prog = row.original
+        if (esRecuperoProg(prog)) return sinDatoRecupero
 
         // Para TURNO: mostrar 2 selects (diurno y nocturno)
         if (prog.modalidad === 'turno') {
@@ -2785,6 +2955,7 @@ export function ProgramacionV2Module() {
       header: 'Confirmación',
       cell: ({ row }) => {
         const prog = row.original
+        if (esRecuperoProg(prog)) return sinDatoRecupero
 
         // Para TURNO: mostrar 2 selects (diurno y nocturno)
         if (prog.modalidad === 'turno') {
@@ -2847,13 +3018,13 @@ export function ProgramacionV2Module() {
       id: 'estado_cabify',
       header: 'Cabify',
       accessorFn: (row) => valorCuentaApp(row, 'cabify'),
-      cell: ({ row }) => celdaCuentaApp(row.original, 'cabify'),
+      cell: ({ row }) => esRecuperoProg(row.original) ? sinDatoRecupero : celdaCuentaApp(row.original, 'cabify'),
     },
     {
       id: 'estado_didi',
       header: 'DiDi',
       accessorFn: (row) => valorCuentaApp(row, 'didi'),
-      cell: ({ row }) => celdaCuentaApp(row.original, 'didi'),
+      cell: ({ row }) => esRecuperoProg(row.original) ? sinDatoRecupero : celdaCuentaApp(row.original, 'didi'),
     },
     {
       id: 'acciones',
@@ -2875,13 +3046,15 @@ export function ProgramacionV2Module() {
           >
             <Send size={16} />
           </button>
-          <button
-            className="prog-btn prog-btn-copy"
-            title="Generar mensaje WhatsApp"
-            onClick={() => handleCopiarMensaje(row.original)}
-          >
-            <MessageSquareText size={16} />
-          </button>
+          {!esRecuperoProg(row.original) && (
+            <button
+              className="prog-btn prog-btn-copy"
+              title="Generar mensaje WhatsApp"
+              onClick={() => handleCopiarMensaje(row.original)}
+            >
+              <MessageSquareText size={16} />
+            </button>
+          )}
           <button
             className="prog-btn prog-btn-edit"
             title="Editar"
@@ -2901,7 +3074,7 @@ export function ProgramacionV2Module() {
       )
     }
     // cuentasLead: las columnas Cabify / DiDi muestran el dato del lead, que vive en ese estado.
-  ], [canCreate, canEdit, canDelete, cuentasLead, vehiculosRC])
+  ], [canCreate, canEdit, canDelete, cuentasLead, vehiculosRC, capitanRecupero])
 
   // Columnas para Enviados (igual que pendientes pero solo botón Ver)
   const enviadosColumns = useMemo<ColumnDef<ProgramacionOnboardingCompleta, any>[]>(() => [
@@ -3035,6 +3208,7 @@ export function ProgramacionV2Module() {
           cambio_auto: 'Cambio aut.',
           cambio_turno: 'Cambio turno',
           devolucion_vehiculo: 'Devolución',
+          recupero_vehiculo: 'Recupero',
           actualizacion_carta_oferta: 'Act. carta oferta',
           asignacion_auto_cargo: 'Asig. cargo',
           entrega_auto_cargo: 'Entrega cargo'
@@ -3099,10 +3273,10 @@ export function ProgramacionV2Module() {
     {
       id: 'capitan',
       header: 'Capitán',
-      accessorFn: (row) => primerNombre(row.created_by_name) || 'Sin dato',
+      accessorFn: (row) => primerNombre(capitanDe(row)) || 'Sin dato',
       cell: ({ row }) => (
-        <span className="prog-capitan" title={row.original.created_by_name || 'Quién hizo la programación'}>
-          {primerNombre(row.original.created_by_name) || '-'}
+        <span className="prog-capitan" title={tituloCapitan(row.original)}>
+          {primerNombre(capitanDe(row.original)) || '-'}
         </span>
       )
     },
@@ -3111,6 +3285,7 @@ export function ProgramacionV2Module() {
       header: 'Documento',
       cell: ({ row }) => {
         const prog = row.original
+        if (esRecuperoProg(prog)) return sinDatoRecupero
 
         const docLabels: Record<string, string> = {
           carta_oferta: 'Carta Ofert.',
@@ -3156,6 +3331,7 @@ export function ProgramacionV2Module() {
       header: 'Confirmación',
       cell: ({ row }) => {
         const prog = row.original
+        if (esRecuperoProg(prog)) return sinDatoRecupero
 
         const confLabels: Record<string, { label: string; color: string }> = {
           confirmo: { label: 'Confirmó', color: '#10B981' },
@@ -3207,12 +3383,15 @@ export function ProgramacionV2Module() {
         </div>
       )
     }
-  ], [vehiculosRC])
+  ], [vehiculosRC, capitanRecupero])
 
   // Stats cards ocultas temporalmente - mostrar todas las programaciones
   const deCapitan = (lista: ProgramacionOnboardingCompleta[]) =>
     capitanFiltro
-      ? lista.filter(p => !!p.created_by_name && claveEmail(p.created_by_name) === claveEmail(capitanFiltro))
+      ? lista.filter(p => {
+          const capitan = capitanDe(p)
+          return !!capitan && claveEmail(capitan) === claveEmail(capitanFiltro)
+        })
       : lista
   const filteredData = deCapitan(programaciones)
   const enviadosFiltrados = deCapitan(programacionesHistorico)
@@ -3323,6 +3502,7 @@ export function ProgramacionV2Module() {
         <DataTable
           data={filteredData}
           columns={columns}
+          stickyLeftColumns={6}
           loading={loading}
           error={error}
           searchPlaceholder="Buscar por patente, conductor..."
@@ -3357,6 +3537,7 @@ export function ProgramacionV2Module() {
         <DataTable
           data={enviadosFiltrados}
           columns={enviadosColumns}
+          stickyLeftColumns={6}
           loading={loadingHistorico}
           searchPlaceholder="Buscar en enviados..."
           headerAction={selectorCapitan}
@@ -3520,7 +3701,7 @@ export function ProgramacionV2Module() {
               <div className="prog-det-cabecera">
                 <div className="prog-det-auto">
                   <span className="prog-det-modelo">
-                    Capitán: {primerNombre(editingProgramacion.created_by_name) || '-'}
+                    Capitán: {primerNombre(capitanDe(editingProgramacion)) || '-'}
                   </span>
                 </div>
                 <div className="prog-det-badges">
@@ -3534,7 +3715,19 @@ export function ProgramacionV2Module() {
               </div>
             </div>
             <div className="modal-body">
-              {/* Vehiculo - Editable con busqueda */}
+              {esRecuperoProg(editingProgramacion) ? (
+                <div className="prog-modal-section">
+                  <h3><Car size={16} /> Vehiculo</h3>
+                  <p style={{ margin: 0, fontSize: '13px' }}>
+                    <strong>{editingProgramacion.vehiculo_entregar_patente || editingProgramacion.vehiculo_entregar_patente_sistema || '-'}</strong>
+                    {' '}{editingProgramacion.vehiculo_entregar_modelo || ''}
+                  </p>
+                  <p style={{ margin: '4px 0 0', fontSize: '12px', color: 'var(--text-secondary)' }}>
+                    En un recupero el vehículo y sus conductores no se cambian: si es otro auto, borrá esta programación y creá una nueva.
+                  </p>
+                </div>
+              ) : (
+              /* Vehiculo - Editable con busqueda */
               <div className="prog-modal-section">
                 <h3><Car size={16} /> Vehiculo</h3>
                 <div className="prog-searchable-select">
@@ -3576,6 +3769,7 @@ export function ProgramacionV2Module() {
                   )}
                 </div>
               </div>
+              )}
 
               {/* Fecha y Hora */}
               <div className="prog-modal-section">
@@ -3602,8 +3796,21 @@ export function ProgramacionV2Module() {
                 </div>
               </div>
 
+              {esRecuperoProg(editingProgramacion) && (
+                <div className="prog-modal-section">
+                  <h3><MapPin size={16} /> Dónde está el vehículo *</h3>
+                  <AddressAutocomplete
+                    value={ubicacionRecuperoEdicion.direccion}
+                    lat={ubicacionRecuperoEdicion.lat}
+                    lng={ubicacionRecuperoEdicion.lng}
+                    onChange={(direccion, lat, lng) => setUbicacionRecuperoEdicion({ direccion, lat: lat ?? null, lng: lng ?? null })}
+                    placeholder="Buscar dirección o marcar en el mapa..."
+                  />
+                </div>
+              )}
+
               {/* Campos segun modalidad */}
-              {editingProgramacion.modalidad === 'turno' ? (
+              {esRecuperoProg(editingProgramacion) ? null : editingProgramacion.modalidad === 'turno' ? (
                 <>
                   {/* Conductor Diurno */}
                   <div className="prog-modal-section prog-edit-turno diurno">
@@ -3694,6 +3901,9 @@ export function ProgramacionV2Module() {
                           <option value="cambio_turno">Cambio de turno</option>
                           <option value="actualizacion_carta_oferta">Actualización carta oferta</option>
                           <option value="devolucion_vehiculo">Devolución vehículo</option>
+                          {editingProgramacion?.tipo_asignacion === 'recupero_vehiculo' && (
+                            <option value="recupero_vehiculo">Recupero vehículo</option>
+                          )}
                         </select>
                       </div>
                       <div>
@@ -3832,6 +4042,9 @@ export function ProgramacionV2Module() {
                           <option value="cambio_turno">Cambio de turno</option>
                           <option value="actualizacion_carta_oferta">Actualización carta oferta</option>
                           <option value="devolucion_vehiculo">Devolución vehículo</option>
+                          {editingProgramacion?.tipo_asignacion === 'recupero_vehiculo' && (
+                            <option value="recupero_vehiculo">Recupero vehículo</option>
+                          )}
                         </select>
                       </div>
                       <div>
@@ -4174,7 +4387,7 @@ export function ProgramacionV2Module() {
                     <label>Modalidad</label>
                     <p>{previewProgramacion.modalidad === 'turno' ? 'Turno' : 'A Cargo'}</p>
                   </div>
-                  {previewProgramacion.modalidad === 'turno' ? (
+                  {esRecuperoProg(previewProgramacion) ? null : previewProgramacion.modalidad === 'turno' ? (
                     <>
                       <div>
                         <label>Tarifa Diurno</label>
@@ -4220,10 +4433,16 @@ export function ProgramacionV2Module() {
                   )}
                   <div>
                     <label>Capitán</label>
-                    <p title={previewProgramacion.created_by_name || undefined}>
-                      {primerNombre(previewProgramacion.created_by_name) || '-'}
+                    <p title={tituloCapitan(previewProgramacion)}>
+                      {primerNombre(capitanDe(previewProgramacion)) || '-'}
                     </p>
                   </div>
+                  {esRecuperoProg(previewProgramacion) && (
+                    <div>
+                      <label>Programado por</label>
+                      <p>{previewProgramacion.created_by_name || '-'}</p>
+                    </div>
+                  )}
                   <div>
                     <label>Programada el</label>
                     <p>{previewProgramacion.created_at ? formatFecha(previewProgramacion.created_at) : '-'}</p>

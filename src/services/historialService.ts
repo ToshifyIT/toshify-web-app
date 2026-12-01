@@ -8,6 +8,7 @@ export type TipoEventoVehiculo =
   | 'asignacion_finalizada'
   | 'asignacion_cancelada'
   | 'devolucion'
+  | 'recupero'
   | 'siniestro'
   | 'regularizacion'
   | 'eliminacion_asignacion'
@@ -22,6 +23,7 @@ export type TipoEventoConductor =
   | 'asignacion_completada'
   | 'asignacion_cancelada'
   | 'devolucion'
+  | 'recupero'
   | 'siniestro'
   | 'regularizacion';
 

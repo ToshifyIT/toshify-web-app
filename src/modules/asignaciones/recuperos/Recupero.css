@@ -1,0 +1,212 @@
+/* src/modules/asignaciones/recuperos/Recupero.css
+   Modales del recupero de vehículo (Confirmar, Reprogramar, Cancelar, Detalle).
+   Se apoyan en .asig-modal-* de AsignacionesModule.css. */
+
+.rec-subtitulo {
+  margin: 4px 0 16px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.rec-campo {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.rec-campo > label,
+.rec-etiqueta {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.rec-campo input[type='text'],
+.rec-campo input[type='date'],
+.rec-campo input[type='datetime-local'],
+.rec-campo select {
+  width: 100%;
+  padding: 8px 10px;
+  border: 2px solid var(--input-border);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-family: inherit;
+  background: var(--input-bg);
+  color: var(--text-primary);
+}
+
+.rec-campo input:focus,
+.rec-campo select:focus {
+  outline: none;
+  border-color: var(--border-focus);
+}
+
+.rec-fila {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+@media (max-width: 560px) {
+  .rec-fila {
+    grid-template-columns: 1fr;
+  }
+}
+
+.rec-ayuda {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.rec-obligatorio {
+  color: var(--color-danger, #dc2626);
+}
+
+.rec-conductor {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.rec-conductor input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--color-primary);
+  cursor: pointer;
+}
+
+.rec-conductor-turno {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.rec-resumen {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px 16px;
+  padding: 12px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+
+@media (max-width: 560px) {
+  .rec-resumen {
+    grid-template-columns: 1fr;
+  }
+}
+
+.rec-dato {
+  min-width: 0;
+}
+
+.rec-dato-valor {
+  margin-top: 2px;
+  font-size: 13px;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rec-dato.ancho {
+  grid-column: 1 / -1;
+}
+
+.rec-seccion-titulo {
+  margin: 18px 0 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.rec-intentos {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rec-intento {
+  padding: 8px 10px;
+  border-left: 3px solid var(--border-primary);
+  background: var(--bg-secondary);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.rec-intento-meta {
+  margin-top: 2px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.rec-estado {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.rec-estado.pendiente {
+  background: var(--badge-yellow-bg, #fef3c7);
+  color: var(--badge-yellow-text, #92400e);
+}
+
+.rec-estado.completado {
+  background: var(--badge-green-bg, #dcfce7);
+  color: var(--badge-green-text, #166534);
+}
+
+.rec-estado.cancelado {
+  background: var(--bg-tertiary, #e5e7eb);
+  color: var(--text-secondary);
+}
+
+.rec-error {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--badge-red-bg, #fee2e2);
+  color: var(--badge-red-text, #991b1b);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.rec-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  color: var(--color-primary);
+  font-size: 12px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.rec-conductor-bloque {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rec-conductor-bloque.apagado .rec-conductor {
+  color: var(--text-secondary);
+}
+
+.rec-link:hover {
+  text-decoration: underline;
+}
