@@ -25,7 +25,8 @@
  *   tiene valor no se toca (nombre, fuente y observaciones incluidos).
  * - ESTADO en leads existentes (2026-11-02): se actualiza al de Sellium si es distinto,
  *   salvo que el lead esté en Documentos enviados, Convocatoria Inducción, Apto
- *   Inducción, Listo Emparejar o Descartado (ESTADOS_PROTEGIDOS): esos no se pisan. Excepción:
+ *   Inducción, Listo Emparejar o Descartado (ESTADOS_PROTEGIDOS): esos no se pisan. Tampoco
+ *   pasa a Documentos enviados si el bot de documentos ya vio que falta alguno (2026-11-30). Excepción:
  *   created_at y fecha_carga, que siempre toman la fecha de creación del Excel.
  * - Leads NUEVOS: fuente SELLIUM, created_at y fecha_carga = fecha de creación del Excel.
  * - Fecha de creación (2026-11-06): se usa "Fecha y hora de alta" (fecha Y hora). Si no
@@ -84,6 +85,17 @@ export const ESTADOS_PREVIOS_A_DOCUMENTOS = [
   'Inicio conversación', 'Contactado Sellium', 'Edad aprobada', 'Zona aprobada', 'Propuesta enviada',
   'Acepta oferta', 'Video recibido', 'Pendiente - Hireflix', 'Ayuda - Hireflix', 'Apto - Hireflix',
 ] as const
+
+/**
+ * "Documentos enviados" son los 4 documentos (2026-11-30). Si el bot de documentos ya revisó
+ * la carpeta (verificacion_documentos) y falta alguno, Sellium no lo pasa a enviados aunque
+ * diga "Completa": el bot lo devolvería a pendientes en la próxima corrida.
+ */
+function faltanDocumentosSegunBot(lead: LeadExistente, nuevo: string): boolean {
+  if (normalizarTexto(nuevo) !== normalizarTexto('Documentos enviados')) return false
+  const docs = (lead.verificacion_documentos as { documentos?: Record<string, { encontrado?: boolean }> } | null)?.documentos
+  return !!docs && Object.values(docs).some(d => !d.encontrado)
+}
 
 function retrocedeDeDocumentos(actual: unknown, nuevo: string): boolean {
   if (normalizarTexto(String(actual ?? '')) !== normalizarTexto('Documentos pendientes')) return false
@@ -754,7 +766,9 @@ function payloadActualizacion(
   let estadoBloqueado = false
   const nuevo = f.estado.estado
   if (nuevo && l.estado_de_lead !== nuevo) {
-    if (estadoProtegido(l.estado_de_lead) || retrocedeDeDocumentos(l.estado_de_lead, nuevo)) estadoBloqueado = true
+    if (estadoProtegido(l.estado_de_lead) || retrocedeDeDocumentos(l.estado_de_lead, nuevo) || faltanDocumentosSegunBot(l, nuevo)) {
+      estadoBloqueado = true
+    }
     else p.estado_de_lead = nuevo
   }
   // Pasa a Descartado por la causal de Sellium: se guarda también la categoría.
