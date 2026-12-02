@@ -3,10 +3,12 @@
 // (lunes a domingo). Misma vista que Integraciones > Cabify: indicadores, buscador con selector
 // de semana y tabla con el conductor compacto, patente, viajes, plata y tasas.
 //
-// DiDi no da kilómetros, score ni datos por día (el Excel es semanal), así que no hay columnas
-// de km ni tasa de ocupación, y el selector es solo por semana. A cambio trae cancelados y tasa
-// de finalización. Los datos se cargan importando los Excel de DiDi Fleet (ver didiService.ts);
-// quien tiene can_edit del submenú importa y vincula conductores.
+// DiDi no da score ni km sin viaje. Los datos los carga por día el robot DiDi Fleet del servidor
+// (didi_historico), así que se puede elegir semana, día o rango, como en Cabify; el período es la
+// suma de sus días. Km con viaje y tiempo en viaje salen de la sección «Viajes» de DiDi (solo con
+// datos por día). Si una semana no tiene días, se usa lo importado de los Excel de DiDi Fleet (ver
+// didiService.ts), que solo se puede importar por semana. Quien tiene can_edit del submenú importa
+// y vincula conductores.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BarChart3, Car, ChevronLeft, ChevronRight, DollarSign, Link2, TrendingUp, Upload, Users, UserX, X } from 'lucide-react'
 import type { ColumnDef } from '@tanstack/react-table'
@@ -23,7 +25,7 @@ import { asignacionesService, findAsignacionEnIndex } from '../../../services/as
 import type { AsignacionActiva } from '../../../services/asignacionesService'
 import {
   cargarConductoresSede,
-  cargarSemanaDidi,
+  cargarPeriodoDidi,
   importarInformeDidi,
   leerInformeDidi,
   vincularConductorDidi,
@@ -58,14 +60,31 @@ interface FilaVista extends FilaDidi {
   cancelados: number | null
   tasaAcept: number | null
   tasaFinal: number | null
+  ocupacion: number | null
   deducciones: number | null
   activo: boolean
 }
 
 type Vista = 'todos' | 'sin_vincular'
 type Semana = WeekOption & { semana: number; anio: number }
+/** Lo elegido en el selector: una semana (con número) o un día / rango (weeksAgo -1 / -2) */
+type Periodo = WeekOption & { semana?: number; anio?: number }
+
+/** weeksAgo del selector para un día puntual (igual que WeekCalendarSelector) */
+const WEEKS_AGO_DIA = -1
 
 const ddmm = (iso: string) => `${iso.slice(8, 10)}/${iso.slice(5, 7)}`
+
+/** Un día con el formato del selector (las flechas pasan de día en día cuando se eligió un día) */
+function opcionDia(fecha: string): Periodo {
+  const [a, m, d] = fecha.split('-').map(Number)
+  return { weeksAgo: WEEKS_AGO_DIA, label: `${d}/${m}/${a}`, startDate: `${fecha}T00:00:00.000Z`, endDate: `${fecha}T23:59:59.999Z` }
+}
+
+function sumarDia(fecha: string, n: number): string {
+  const [a, m, d] = fecha.split('-').map(Number)
+  return new Date(Date.UTC(a, m - 1, d + n)).toISOString().slice(0, 10)
+}
 
 /** Semanas elegibles, de la más reciente (weeksAgo 0) a la más vieja, con el formato del selector de Cabify */
 function semanasDisponibles(): Semana[] {
@@ -124,8 +143,11 @@ export function DidiModule() {
   const usuario = profile?.full_name || 'Usuario'
 
   const semanas = useMemo(semanasDisponibles, [])
-  const [elegida, setElegida] = useState<Semana>(semanas[0])
+  const [elegida, setElegida] = useState<Periodo>(semanas[0])
   const { semana, anio } = elegida
+  const inicio = elegida.startDate.slice(0, 10)
+  const fin = elegida.endDate.slice(0, 10)
+  const esSemana = semana !== undefined && anio !== undefined
 
   const [filas, setFilas] = useState<FilaDidi[] | null>([])
   const [conductores, setConductores] = useState<ConductorSede[]>([])
@@ -139,14 +161,14 @@ export function DidiModule() {
   const cargar = useCallback(async () => {
     setCargando(true)
     try {
-      setFilas(await cargarSemanaDidi(anio, semana, aplicarFiltroSede))
+      setFilas(await cargarPeriodoDidi({ inicio, fin, anio, semana }, aplicarFiltroSede))
     } catch (error) {
       console.error('Error cargando datos de DiDi:', error)
       showError('Error', 'No se pudieron cargar los datos de DiDi')
     } finally {
       setCargando(false)
     }
-  }, [anio, semana, aplicarFiltroSede])
+  }, [inicio, fin, anio, semana, aplicarFiltroSede])
 
   useEffect(() => { void cargar() }, [cargar])
 
@@ -166,6 +188,10 @@ export function DidiModule() {
   const importar = async (archivo: File) => {
     if (!sedeActualId) {
       showWarning('Elegí una sede', 'Para importar, elegí la sede de la flota (arriba a la derecha)')
+      return
+    }
+    if (semana === undefined || anio === undefined) {
+      showWarning('Elegí una semana', 'El informe de DiDi Fleet es semanal: elegí una semana completa para importarlo')
       return
     }
     setImportando(true)
@@ -210,13 +236,14 @@ export function DidiModule() {
         asig,
         nombreVista: nombreCompleto ? formatNombreCompleto(nombreCompleto) : f.nombre_didi,
         dni: c?.numero_dni || null,
-        patente: asig?.patente || null,
+        patente: asig?.patente || f.patente_didi || null,
         porHora: f.ganancia_total !== null && horas ? f.ganancia_total / horas : null,
         rechazados: f.viajes_asignados !== null && f.viajes_aceptados !== null
           ? Math.max(f.viajes_asignados - f.viajes_aceptados, 0) : null,
         cancelados: suma(f.cancelados_pasajero, f.cancelados_conductor),
         tasaAcept: tasa(f.tasa_aceptacion),
         tasaFinal: tasa(f.tasa_finalizacion),
+        ocupacion: f.horas_con_viaje && horas ? Math.min((f.horas_con_viaje / horas) * 100, 100) : null,
         deducciones: suma(f.deduccion_plataforma, f.impuesto),
         // Trabajó en la semana: algún viaje, ganancia o se conectó (horas en línea)
         activo: (f.viajes_finalizados || 0) > 0 || (f.viajes_pagados || 0) > 0 ||
@@ -367,6 +394,37 @@ export function DidiModule() {
         size: 75,
         minSize: 65,
       },
+      {
+        id: 'km_con_viaje',
+        header: 'Km c/ viaje',
+        accessorFn: f => f.km_con_viaje ?? -1,
+        cell: ({ row }) => {
+          const v = row.original.km_con_viaje
+          return v ? <span title="Distancia origen → destino de los viajes finalizados (la que calcula DiDi)">{formatNumero(v, 1)} km</span> : sinDato
+        },
+        size: 100,
+        minSize: 85,
+      },
+      {
+        id: 'tiempo_en_viaje',
+        header: 'T. en viaje',
+        accessorFn: f => f.ocupacion ?? -1,
+        cell: ({ row }) => {
+          const f = row.original
+          const t = formatHoras(f.horas_con_viaje ?? null)
+          if (!t) return sinDato
+          return (
+            <span
+              className="cabify-hours"
+              title="Desde que acepta hasta que termina cada viaje (incluye ir a buscar al pasajero), sobre las horas en línea"
+            >
+              {t}{f.ocupacion !== null ? ` · ${formatNumero(f.ocupacion, 0)}%` : ''}
+            </span>
+          )
+        },
+        size: 115,
+        minSize: 100,
+      },
       plata('ganancia_efectivo', 'Efectivo'),
       plata('ganancia_tarjeta', 'App'),
       plata('cargo_tag', 'Peajes', 'cabify-money tolls', 100),
@@ -412,13 +470,21 @@ export function DidiModule() {
     return activos
   }, [elegida, semanas, vista])
 
+  // Semana: la de la lista (con su número). Día o rango: tal cual lo arma el selector.
   const cambiarSemana = (w: WeekOption) => {
+    if (w.weeksAgo < 0) { setElegida(w); setVista('todos'); return }
     const s = semanas.find(x => x.startDate.slice(0, 10) === w.startDate.slice(0, 10))
     if (s) { setElegida(s); setVista('todos') }
   }
-  const indice = semanas.indexOf(elegida)
-  const anterior = semanas[indice + 1]
-  const siguiente = indice > 0 ? semanas[indice - 1] : undefined
+  // Flechas: de semana en semana o, si se eligió un día, de día en día (un rango no tiene flechas)
+  const hoy = hoyART()
+  const esDia = elegida.weeksAgo === WEEKS_AGO_DIA
+  const indice = semanas.indexOf(elegida as Semana)
+  const anterior: Periodo | undefined = esDia ? opcionDia(sumarDia(inicio, -1)) : esSemana ? semanas[indice + 1] : undefined
+  const siguiente: Periodo | undefined = esDia
+    ? (inicio < hoy ? opcionDia(sumarDia(inicio, 1)) : undefined)
+    : esSemana && indice > 0 ? semanas[indice - 1] : undefined
+  const unidad = esDia ? 'Día' : 'Semana'
 
   const opcionesConductor = useMemo(() => conductores.map(c => ({
     value: c.id,
@@ -438,14 +504,14 @@ export function DidiModule() {
   const encabezado = (
     <div className="cabify-header cabify-header-inline">
       <div className="cabify-controls">
-        <div className="cabify-semana-nav" role="group" aria-label="Cambiar de semana">
+        <div className="cabify-semana-nav" role="group" aria-label="Cambiar de período">
           <button
             type="button"
             className="cabify-semana-flecha"
             onClick={() => anterior && cambiarSemana(anterior)}
             disabled={importando || !anterior}
-            aria-label="Semana anterior"
-            title={anterior ? `Semana anterior (${anterior.label})` : 'No hay semanas anteriores'}
+            aria-label={`${unidad} anterior`}
+            title={anterior ? `${unidad} anterior (${anterior.label})` : 'Sin anterior'}
           >
             <ChevronLeft size={18} />
           </button>
@@ -454,21 +520,20 @@ export function DidiModule() {
             availableWeeks={semanas}
             isDisabled={importando}
             onWeekChange={cambiarSemana}
-            soloSemanas
           />
           <button
             type="button"
             className="cabify-semana-flecha"
             onClick={() => siguiente && cambiarSemana(siguiente)}
             disabled={importando || !siguiente}
-            aria-label="Semana siguiente"
-            title={siguiente ? `Semana siguiente (${siguiente.label})` : 'Es la semana más reciente'}
+            aria-label={`${unidad} siguiente`}
+            title={siguiente ? `${unidad} siguiente (${siguiente.label})` : 'Es el más reciente'}
           >
             <ChevronRight size={18} />
           </button>
           <span className="cabify-semana-rango">
-            {ddmm(elegida.startDate)} – {ddmm(elegida.endDate)}
-            {elegida.weeksAgo === 0 ? ' · en curso' : ''}
+            {inicio === fin ? ddmm(inicio) : `${ddmm(inicio)} – ${ddmm(fin)}`}
+            {elegida.weeksAgo === 0 || (inicio <= hoy && hoy <= fin) ? ' · en curso' : ''}
           </span>
           {elegida.weeksAgo !== 0 && (
             <button type="button" className="cabify-semana-hoy" onClick={() => cambiarSemana(semanas[0])} disabled={importando}>
@@ -489,8 +554,10 @@ export function DidiModule() {
               type="button"
               className="btn-primary didi-importar"
               onClick={() => archivoRef.current?.click()}
-              disabled={importando}
-              title="Excel del Informe de ganancias o del Informe de viaje de DiDi Fleet, de la semana elegida"
+              disabled={importando || !esSemana}
+              title={esSemana
+                ? 'Excel del Informe de ganancias o del Informe de viaje de DiDi Fleet, de la semana elegida'
+                : 'El informe de DiDi Fleet es semanal: elegí una semana completa para importarlo'}
             >
               <Upload size={15} /> {importando ? 'Importando...' : 'Importar informe'}
             </button>
@@ -551,15 +618,17 @@ export function DidiModule() {
             loading={cargando}
             searchPlaceholder="Buscar conductor por nombre, DNI, patente..."
             emptyIcon={<Car size={48} />}
-            emptyTitle={vista === 'sin_vincular' ? 'Todos los conductores están vinculados' : 'Sin datos de DiDi en esta semana'}
+            emptyTitle={vista === 'sin_vincular' ? 'Todos los conductores están vinculados' : 'Sin datos de DiDi en este período'}
             emptyDescription={vista === 'todos'
-              ? 'Importá el Informe de ganancias y el Informe de viaje de DiDi Fleet de esta semana (botón «Importar informe»).'
+              ? esSemana
+                ? 'El robot DiDi Fleet todavía no cargó esta semana. También podés importar el Informe de ganancias y el Informe de viaje (botón «Importar informe»).'
+                : 'El robot DiDi Fleet todavía no cargó estos días.'
               : ''}
             pageSize={100}
             pageSizeOptions={[10, 20, 50, 100]}
             stickyLeftColumns={2}
             externalFilters={filtrosExternos}
-            resetFiltersKey={`${anio}-${semana}-${vista}`}
+            resetFiltersKey={`${inicio}-${fin}-${vista}`}
             headerAction={encabezado}
           />
         </div>
