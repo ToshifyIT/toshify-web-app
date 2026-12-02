@@ -1533,18 +1533,25 @@ export function SaldosAbonosTab() {
       })
       if (!ok) return
       try {
-        const { nuevoSaldo, avisoB1 } = await registrarTransferencia(
+        const { nuevoSaldo, montoB1, avisoB1 } = await registrarTransferencia(
           saldo.conductor_id,
           formValues.transferencia,
           { recordar: formValues.recordar, vinculo: formValues.vinculo, esB1: formValues.esB1 },
           { id: profile?.id ?? null, nombre: profile?.full_name ?? null },
         )
+        const importe = formValues.transferencia.importe
+        // B1 cuenta solo hasta lo que le falta en la semana: el resto entra como transferencia común
+        const detalleB1 = !formValues.esB1 ? ''
+          : montoB1 >= importe ? ' · se suma a lo pagado de B1'
+            : montoB1 > 0
+              ? ` · ${formatCurrency(montoB1)} a B1 (tope de la semana) y ${formatCurrency(importe - montoB1)} como Transferencia bancaria`
+              : ' · B1 de la semana ya estaba completo: entró como Transferencia bancaria'
         if (avisoB1) {
           showWarning('La transferencia entró al saldo, pero no se pudo marcar en Licencia B1', avisoB1)
         } else {
           showSuccess(
-            formValues.esB1 ? 'Transferencia B1 registrada' : 'Transferencia registrada',
-            `Nuevo saldo: ${formatCurrency(nuevoSaldo)}${formValues.esB1 ? ' · se suma a lo pagado de B1' : ''}`,
+            formValues.esB1 && montoB1 > 0 ? 'Transferencia B1 registrada' : 'Transferencia registrada',
+            `Nuevo saldo: ${formatCurrency(nuevoSaldo)}${detalleB1}`,
           )
         }
         cargarSaldos()

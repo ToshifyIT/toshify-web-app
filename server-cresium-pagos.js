@@ -6,8 +6,10 @@
  * se cruza con un conductor se carga en su saldo igual que un pago manual de Saldos (abono +
  * saldos_conductores + historial control_saldos, tipo pago_manual):
  *   · referencia "Transferencia bancaria - B1" si ese día el conductor paga por día con la
- *     promoción de licencia B1 (mismo período que Facturación > Licencia B1);
- *   · "Transferencia bancaria" en cualquier otro caso.
+ *     promoción de licencia B1 (mismo período que Facturación > Licencia B1), solo hasta el
+ *     tope de B1 de esa semana (regla 2026-12-01, ver topeB1);
+ *   · "Transferencia bancaria" en cualquier otro caso, y con lo que pase el tope B1 (el
+ *     depósito queda en dos líneas: sql/cresium_pagos_tope_b1.sql).
  * Sin nombres: el vínculo con el depósito queda en cresium_movimientos.pago_*.
  *
  * Cruce con el conductor (mismo orden que Administración > Cresium conductores):
@@ -40,6 +42,8 @@ const DESDE_PAGOS = '2026-11-26T15:00:00Z'
 export const CONCEPTO_TRANSFERENCIA = 'Transferencia bancaria'
 export const CONCEPTO_TRANSFERENCIA_B1 = 'Transferencia bancaria - B1'
 const CLAVE_PROMO_B1 = 'CYBER_LICENCIA_B1'
+/** Pago diario de la promoción B1 (PROMO_B1_PAGO_DIARIO en pagosB1.ts) */
+export const PAGO_DIARIO_B1 = 15000
 // Usuario de los movimientos que carga solo: R2DT, el asistente de automatizaciones
 const USUARIO = 'R2DT'
 const TIMEOUT_MS = 30000
@@ -185,6 +189,48 @@ export function periodoB1(promo, conductor, ingreso) {
   return hasta >= ingreso ? { desde: ingreso, hasta } : null
 }
 
+/**
+ * Días con turno del conductor entre desde y hasta (inclusive), como los días de
+ * cargarIngresosConductores (promocionesFacturacion.ts): una asignación sin fin llega hasta
+ * `hasta`.
+ */
+export function diasConTurno(asignaciones, conductorId, desde, hasta) {
+  const dias = new Set()
+  if (desde > hasta) return []
+  for (const ac of asignaciones) {
+    if (ac.conductor_id !== conductorId) continue
+    const padre = ac.asignaciones
+    if (!padre) continue
+    const estadoPadre = String(padre.estado || '').toLowerCase()
+    if (['programado', 'programada'].includes(estadoPadre)) continue
+    if (['finalizada', 'cancelada', 'finalizado', 'cancelado'].includes(estadoPadre) && !padre.fecha_fin) continue
+    const inicios = [fechaArg(ac.fecha_inicio), fechaArg(padre.fecha_inicio)].filter(Boolean).sort()
+    if (inicios.length === 0) continue
+    const finales = [fechaArg(ac.fecha_fin), fechaArg(padre.fecha_fin)].filter(Boolean).sort()
+    const inicio = inicios[inicios.length - 1]
+    const fin = finales.length > 0 ? finales[0] : hasta
+    const primero = inicio > desde ? inicio : desde
+    const ultimo = fin < hasta ? fin : hasta
+    for (let d = primero; d <= ultimo; d = sumarDias(d, 1)) dias.add(d)
+  }
+  return [...dias].sort()
+}
+
+/**
+ * Tope B1 de una transferencia (regla 2026-12-01): lo que le falta adelantar en la semana =
+ * días con turno de la semana dentro de su período B1 × $15.000, menos lo que ya pagó a B1
+ * esa semana. Lo que pase el tope entra al saldo como "Transferencia bancaria" común.
+ */
+export function topeB1(diasSemana, usadoSemana) {
+  return Math.max(0, redondear(diasSemana * PAGO_DIARIO_B1 - (Number(usadoSemana) || 0)))
+}
+
+/** Parte de un depósito que cuenta para B1 (pago_monto_b1 null = cargado antes del tope). */
+export function parteB1DeDeposito(d) {
+  if (d.pago_monto_b1 !== null && d.pago_monto_b1 !== undefined) return Number(d.pago_monto_b1) || 0
+  return d.abono?.concepto === CONCEPTO_TRANSFERENCIA_B1 ? Number(d.importe) || 0 : 0
+}
+
 /* ------------------------------ Supabase --------------------------------- */
 
 async function fetchConTimeout(url, opciones = {}) {
@@ -274,7 +320,7 @@ async function cargar(cfg, simular, sedeId) {
   const resumen = { cargados: 0, omitidos: 0, sinConductor: 0, detalle: [] }
   const movimientos = await selectTodo(
     cfg,
-    'cresium_movimientos?select=id,empresa,cresium_id,fecha,procesado_en,cuit,cuenta_contraparte,importe' +
+    'cresium_movimientos?select=id,empresa,cresium_id,fecha,procesado_en,cuit,cuenta_contraparte,importe,pago_monto_b1' +
       `&direccion=eq.entrada&tipo=eq.DEPOSIT&estado=eq.SUCCESS&fecha=gte.${DESDE_PAGOS.slice(0, 10)}` +
       `&procesado_en=gte.${DESDE_PAGOS}` +
       '&pago_cargado_en=is.null&pago_omitido=is.null&order=procesado_en.asc' +
@@ -310,8 +356,10 @@ async function cargar(cfg, simular, sedeId) {
     .filter(({ c }) => c.categoria_licencia === 'B1' || (c.fecha_licencia_b1 && c.fecha_licencia_d1))
     .map(({ c }) => c.id))]
   let ingresos = new Map()
+  let asigs = []
   if (promo && candidatosB1.length > 0) {
-    const [asigs, reingresos] = await Promise.all([
+    let reingresos
+    ;[asigs, reingresos] = await Promise.all([
       enLotes(candidatosB1, (ids) => selectTodo(
         cfg,
         'asignaciones_conductores?select=conductor_id,fecha_inicio,fecha_fin,asignaciones!inner(estado,fecha_inicio,fecha_fin)' +
@@ -323,6 +371,33 @@ async function cargar(cfg, simular, sedeId) {
       )),
     ])
     ingresos = calcularIngresos(asigs, reingresos, conductores.filter((c) => candidatosB1.includes(c.id)), hoyART())
+  }
+
+  // Lo ya pagado a B1 en cada semana (conductor|lunes): transferencias cargadas (su parte B1)
+  // y efectivo cargado en Saldos con el tilde B1. Se va sumando con lo que se carga acá.
+  const usadoB1 = new Map()
+  const usadoB1Semana = async (conductorId, lunes) => {
+    const clave = `${conductorId}|${lunes}`
+    if (!usadoB1.has(clave)) {
+      const domingo = sumarDias(lunes, 6)
+      const [depositos, efectivo] = await Promise.all([
+        selectTodo(
+          cfg,
+          'cresium_movimientos?select=id,importe,pago_monto_b1,abono:abonos_conductores!pago_abono_id(concepto)' +
+            `&pago_conductor_id=eq.${conductorId}&pago_cargado_en=not.is.null&fecha=gte.${lunes}&fecha=lte.${domingo}`,
+        ),
+        selectTodo(
+          cfg,
+          `promocion_b1_pagos?select=monto&conductor_id=eq.${conductorId}&origen=eq.manual&anulado_at=is.null` +
+            `&fecha=gte.${lunes}&fecha=lte.${domingo}`,
+        ),
+      ])
+      usadoB1.set(clave, redondear(
+        depositos.reduce((s, d) => s + parteB1DeDeposito(d), 0) +
+          efectivo.reduce((s, e) => s + (Number(e.monto) || 0), 0),
+      ))
+    }
+    return usadoB1.get(clave)
   }
 
   // Pagos manuales ya emparejados con otro depósito (no se usan dos veces)
@@ -337,7 +412,19 @@ async function cargar(cfg, simular, sedeId) {
     if (!(monto > 0)) continue
     const periodo = periodoB1(promo, c, ingresos.get(c.id))
     const esB1 = !!periodo && fecha >= periodo.desde && fecha <= periodo.hasta
-    const concepto = esB1 ? CONCEPTO_TRANSFERENCIA_B1 : CONCEPTO_TRANSFERENCIA
+    // B1 solo hasta lo que le falta adelantar en la semana; el resto, Transferencia bancaria
+    const lunes = lunesDe(fecha)
+    let montoB1 = 0
+    if (esB1) {
+      const domingo = sumarDias(lunes, 6)
+      const dias = diasConTurno(
+        asigs, c.id,
+        periodo.desde > lunes ? periodo.desde : lunes,
+        periodo.hasta < domingo ? periodo.hasta : domingo,
+      ).length
+      montoB1 = Math.min(monto, topeB1(dias, await usadoB1Semana(c.id, lunes)))
+    }
+    const concepto = montoB1 > 0 ? CONCEPTO_TRANSFERENCIA_B1 : CONCEPTO_TRANSFERENCIA
 
     // ¿Ya se cargó a mano?
     const manuales = await selectTodo(
@@ -361,7 +448,7 @@ async function cargar(cfg, simular, sedeId) {
     const item = {
       cresium_id: m.cresium_id, empresa: m.empresa, fecha, monto, conductor_id: c.id,
       conductor: `${c.nombres || ''} ${c.apellidos || ''}`.trim(), concepto,
-      semana: sem.semana, anio: sem.anio, accion: manual ? 'omitido_ya_cargado' : 'cargar',
+      monto_b1: montoB1, semana: sem.semana, anio: sem.anio, accion: manual ? 'omitido_ya_cargado' : 'cargar',
     }
     resumen.detalle.push(item)
     if (simular) {
@@ -387,13 +474,17 @@ async function cargar(cfg, simular, sedeId) {
       continue
     }
 
-    if (await cargarUno(cfg, m, c, { monto, concepto, sem })) resumen.cargados++
+    if (await cargarUno(cfg, m, c, { monto, montoB1, concepto, sem })) {
+      resumen.cargados++
+      const clave = `${c.id}|${lunes}`
+      if (montoB1 > 0) usadoB1.set(clave, redondear((usadoB1.get(clave) || 0) + montoB1))
+    }
   }
   return resumen
 }
 
 /** Carga un depósito como pago. false si otra vuelta ya lo tomó. */
-async function cargarUno(cfg, m, c, { monto, concepto, sem }) {
+async function cargarUno(cfg, m, c, { monto, montoB1, concepto, sem }) {
   // Reservar el depósito (una sola escritura: solo si sigue pendiente)
   const ahora = new Date().toISOString()
   const reservado = await pedir(
@@ -486,8 +577,26 @@ async function cargarUno(cfg, m, c, { monto, concepto, sem }) {
     await pedir(cfg, `cresium_movimientos?id=eq.${m.id}`, {
       method: 'PATCH',
       headers: { Prefer: 'return=minimal' },
-      body: JSON.stringify({ pago_abono_id: abono[0].id, pago_control_saldo_id: movimiento[0].id }),
+      body: JSON.stringify({
+        pago_abono_id: abono[0].id,
+        pago_control_saldo_id: movimiento[0].id,
+        // Entero en B1, o nada: se anota acá. Si pasa el tope lo anota la división (abajo).
+        ...(montoB1 >= monto || montoB1 <= 0 ? { pago_monto_b1: montoB1 > 0 ? monto : 0 } : {}),
+      }),
     })
+
+    // Pasó el tope B1 de la semana: B1 hasta el tope + "Transferencia bancaria" con el resto
+    if (montoB1 > 0 && montoB1 < monto) {
+      try {
+        await pedir(cfg, 'rpc/cresium_dividir_pago_b1', {
+          method: 'POST',
+          body: JSON.stringify({ p_movimiento_id: m.id, p_monto_b1: montoB1 }),
+        })
+      } catch (err) {
+        // El pago ya está en el saldo (entero como B1): solo falta separar la línea
+        console.error(`[cresium-pagos] Depósito ${m.empresa} ${m.cresium_id}: entró al saldo pero no se pudo separar la parte B1 ($${montoB1} de $${monto}):`, err.message)
+      }
+    }
     return true
   } catch (err) {
     // Queda reservado (no se vuelve a cargar solo): revisar a mano con este mensaje

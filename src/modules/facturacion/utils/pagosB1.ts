@@ -23,6 +23,10 @@
 // historial (ResumenB1.semanas). Es la misma regla que la facturación: saldo a favor de la
 // semana = lo pagado con fecha en esa semana.
 //
+// Regla 2026-12-01: una transferencia cuenta para B1 solo hasta lo que le falta adelantar en
+// la semana (cresium_movimientos.pago_monto_b1); lo que pasa entra al saldo como
+// "Transferencia bancaria" común. Por las dudas, cada semana tampoco suma más que sus días.
+//
 // Regla 2026-11-26: cada pago es un pago más del conductor y entra a su saldo. La factura ya
 // no lo descuenta: la línea de la promoción queda informativa.
 //   · Depósitos de Cresium: los carga el servidor (server-cresium-pagos.js) como
@@ -88,6 +92,8 @@ export interface PagoB1 {
   yaCargadoAMano?: boolean
   /** Depósito de Cresium que el servidor ya cargó en el saldo */
   enSaldo?: boolean
+  /** Monto total del depósito cuando solo una parte cuenta para B1 (pasó el tope semanal) */
+  importeDeposito?: number
 }
 
 /** Datos del conductor para cruzar con Cresium y período en que paga por día. */
@@ -116,6 +122,8 @@ export interface MovimientoCresium {
   /** Cuándo lo cargó el servidor en el saldo (sql/cresium_pagos_conductores.sql) */
   pago_cargado_en?: string | null
   pago_omitido?: string | null
+  /** Parte que cuenta para B1 (sql/cresium_pagos_tope_b1.sql); null = entero */
+  pago_monto_b1?: number | null
 }
 
 export type EstadoDiaB1 = 'pagado' | 'atrasado' | 'parcial' | 'no_pago' | 'adelantado' | 'proximo' | 'en_curso'
@@ -233,7 +241,7 @@ function errorTabla(error: { code?: string; message: string }): Error {
 
 /** Depósitos acreditados de Cresium entre dos fechas (inclusive). */
 const COLUMNAS_DEPOSITO = 'id, empresa, fecha, procesado_en, contraparte, cuit, cuenta_contraparte, importe'
-const COLUMNAS_PAGO = ', pago_cargado_en, pago_omitido'
+const COLUMNAS_PAGO = ', pago_cargado_en, pago_omitido, pago_monto_b1'
 /** Las columnas de pago existen desde sql/cresium_pagos_conductores.sql: sin él, se leen sin ellas */
 let hayColumnasPago = true
 const columnasDeposito = () => COLUMNAS_DEPOSITO + (hayColumnasPago ? COLUMNAS_PAGO : '')
@@ -259,18 +267,29 @@ async function leerDepositosCresium(desde: string, hasta: string): Promise<Movim
       .order('fecha').order('id')
       .range(desdeFila, desdeFila + LOTE - 1)
     if (error) throw Object.assign(new Error(`No se pudieron leer los depósitos de Cresium: ${error.message}`), { faltaColumna: faltaColumna(error) })
-    filas.push(...((data || []) as any[]).map(m => ({ ...m, importe: Number(m.importe) || 0 })))
+    filas.push(...((data || []) as any[]).map(normalizarDeposito))
     if (!data || data.length < LOTE) break
   }
   return filas
 }
 
+function normalizarDeposito(m: any): MovimientoCresium {
+  return {
+    ...m,
+    importe: Number(m.importe) || 0,
+    pago_monto_b1: m.pago_monto_b1 === null || m.pago_monto_b1 === undefined ? null : Number(m.pago_monto_b1) || 0,
+  }
+}
+
 function pagoDeMovimiento(m: MovimientoCresium, origen: OrigenPagoB1, registro?: any): PagoB1 {
+  // Solo la parte B1 del depósito (lo que pasó el tope de la semana entró como transferencia común)
+  const monto = m.pago_monto_b1 === null || m.pago_monto_b1 === undefined ? m.importe : Math.min(m.importe, m.pago_monto_b1)
   return {
     key: registro ? `reg-${registro.id}` : `mov-${m.id}`,
     origen,
     fecha: registro?.fecha || m.fecha,
-    monto: m.importe,
+    monto,
+    importeDeposito: monto < m.importe ? m.importe : undefined,
     pagador: m.contraparte,
     cuit: m.cuit,
     empresa: m.empresa,
@@ -342,7 +361,7 @@ export async function cargarPagosB1(
       .select(columnasDeposito())
       .in('id', faltan.slice(i, i + 200))
     if (error) throw new Error(`No se pudieron leer los depósitos de Cresium: ${error.message}`)
-    for (const m of (data || []) as any[]) movPorId.set(m.id, { ...m, importe: Number(m.importe) || 0 })
+    for (const m of (data || []) as any[]) movPorId.set(m.id, normalizarDeposito(m))
   }
 
   // Índices para el cruce automático (mismo orden que server-cresium-pagos.js)
@@ -387,6 +406,8 @@ export async function cargarPagosB1(
 
   const agregar = (conductorId: string, pago: PagoB1) => {
     if (pago.fecha < rango.desde || pago.fecha > rango.hasta) return
+    // Transferencia que entró entera como común (B1 de esa semana ya estaba completo)
+    if (pago.movimientoId && pago.monto <= 0) return
     const lista = resultado.get(conductorId) || []
     lista.push(pago)
     resultado.set(conductorId, lista)
@@ -457,7 +478,11 @@ export function repartirPagosB1(dias: string[], pagos: PagoB1[], hoy = hoyART())
   for (const lunes of [...new Set([...diasPorSemana.keys(), ...pagosPorSemana.keys()])].sort()) {
     const diasSemana = diasPorSemana.get(lunes) || []
     const pagosSemana = pagosPorSemana.get(lunes) || []
-    const pagado = redondear(pagosSemana.reduce((s, p) => s + p.monto, 0))
+    // Tope de la semana: sus días × $15.000 (lo de más es saldo común, no B1)
+    const pagado = Math.min(
+      redondear(pagosSemana.reduce((s, p) => s + p.monto, 0)),
+      diasSemana.length * PROMO_B1_PAGO_DIARIO,
+    )
 
     // Fecha en que lo pagado en la semana alcanzó cada monto
     let idxPago = 0
@@ -506,7 +531,7 @@ export function repartirPagosB1(dias: string[], pagos: PagoB1[], hoy = hoyART())
     pagadoSemana: actual?.pagado ?? 0,
     faltante: actual?.faltante ?? 0,
     adelantado: actual?.adelantado ?? 0,
-    totalPagado: redondear(ordenados.reduce((s, p) => s + p.monto, 0)),
+    totalPagado: redondear(semanas.reduce((s, x) => s + x.pagado, 0)),
     semanasIncompletas: anteriores.filter(s => s.faltante > 0).length,
     faltanteAnteriores: redondear(anteriores.reduce((s, x) => s + x.faltante, 0)),
   }
