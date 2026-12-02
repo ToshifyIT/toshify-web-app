@@ -1038,7 +1038,7 @@ export function LicenciaB1Tab() {
                         <td style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{p.pagador || '-'}</td>
                         <td className="lb1-kardex-tenue">{p.cuit || '-'}</td>
                         <td className="lb1-kardex-tenue lb1-kardex-corto" title={p.nota || ''}>{p.nota || '-'}</td>
-                        <td className="lb1-der lb1-kardex-monto" style={{ color: '#16a34a', fontWeight: 700 }}>+{formatCurrency(p.monto)}</td>
+                        <td className="lb1-der lb1-kardex-monto" style={{ color: '#16a34a', fontWeight: 700 }} title={p.importeDeposito !== undefined ? `De ${formatCurrency(p.importeDeposito)} depositados (el resto pasó el tope B1 de la semana)` : undefined}>+{formatCurrency(p.monto)}</td>
                         <td className="lb1-kardex-tenue">{cargadoPorCorto(p)}</td>
                         <td style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
                           <button className="lb1-kardex-icono" onClick={() => setPagoVer(p)} title="Ver detalle"><Eye size={13} /></button>
@@ -1068,7 +1068,18 @@ export function LicenciaB1Tab() {
               <p className="lb1-tenue" style={{ marginTop: 0 }}>{detalle.nombre}</p>
               <div className="lb1-detalle-pago">
                 <span className="lb1-label">Monto</span>
-                <span className="lb1-monto lb1-verde">{formatCurrency(pagoVer.monto)}</span>
+                <span style={{ minWidth: 0 }}>
+                  <span className="lb1-monto lb1-verde">{formatCurrency(pagoVer.monto)}</span>
+                  {pagoVer.importeDeposito !== undefined && (
+                    <span
+                      className="lb1-tenue"
+                      style={{ display: 'block', marginTop: '2px', fontSize: '12px', whiteSpace: 'normal', fontFamily: 'inherit' }}
+                    >
+                      De {formatCurrency(pagoVer.importeDeposito)} depositados. Los otros {formatCurrency(pagoVer.importeDeposito - pagoVer.monto)} pasaron
+                      el tope B1 de la semana y entraron al saldo como Transferencia bancaria.
+                    </span>
+                  )}
+                </span>
                 <span className="lb1-label">Día al que corresponde</span>
                 <span>{diaSemana(pagoVer.fecha)} {formatFecha(pagoVer.fecha)}</span>
                 <span className="lb1-label">Origen</span>
