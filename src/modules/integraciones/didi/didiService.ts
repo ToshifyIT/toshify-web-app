@@ -1,6 +1,11 @@
 // src/modules/integraciones/didi/didiService.ts
 // Integraciones > DiDi: datos de los conductores en DiDi Fleet por semana (sql/didi_integracion.sql).
 //
+// Datos por día (sql/didi_historico.sql): el robot DiDi Fleet del servidor carga didi_historico
+// (una fila por conductor y día, como cabify_historico), con km y tiempo en viaje de la sección
+// «Viajes» (sql/didi_historico_km.sql). El período elegido (semana, día o rango) se arma sumando
+// sus días; si una semana no tiene días cargados, se usa didi_semanal (lo importado por Excel).
+//
 // La carga es por Excel: «Informe de ganancias» e «Informe de viaje» de DiDi Fleet (DiDi los
 // manda por email con «Descargar informe»). Las columnas se reconocen por su nombre, así no
 // importa el orden. El Excel no trae DNI ni fechas: se importa en la semana elegida en
@@ -41,6 +46,12 @@ export interface FilaDidi {
   ganancias_importado_en: string | null
   viajes_importado_en: string | null
   importado_por: string | null
+  /** Solo con datos por día (didi_historico): km de los viajes finalizados (origen → destino) */
+  km_con_viaje?: number | null
+  /** Solo con datos por día: horas desde que acepta hasta que termina cada viaje */
+  horas_con_viaje?: number | null
+  /** Solo con datos por día: patente con la que hizo más viajes en el período */
+  patente_didi?: string | null
   conductor: { nombres: string | null; apellidos: string | null; numero_dni: string | null; email: string | null } | null
 }
 
@@ -53,7 +64,8 @@ export interface ConductorSede {
 
 type Campo = Exclude<keyof FilaDidi,
   'id' | 'anio' | 'semana' | 'nombre_didi' | 'nombre_norm' | 'conductor_id' | 'conductor' |
-  'ganancias_importado_en' | 'viajes_importado_en' | 'importado_por'>
+  'ganancias_importado_en' | 'viajes_importado_en' | 'importado_por' |
+  'km_con_viaje' | 'horas_con_viaje' | 'patente_didi'>
 
 /**
  * Columnas de cada informe: nombre de la columna en DiDi (sin acentos, en mayúsculas) → campo.
@@ -212,8 +224,102 @@ async function cargarVinculos(): Promise<Map<string, string | null>> {
   return new Map((data || []).map((v: { nombre_norm: string; conductor_id: string | null }) => [v.nombre_norm, v.conductor_id]))
 }
 
-/** Filas de una semana (de la sede elegida). null si las tablas todavía no existen. */
-export async function cargarSemanaDidi(anio: number, semana: number, aplicarFiltroSede: FiltroSede): Promise<FilaDidi[] | null> {
+const esTablaFaltante = (error: unknown) => {
+  const codigo = (error as { code?: string }).code
+  return codigo === '42P01' || codigo === 'PGRST205'
+}
+
+/** Campos que se suman al juntar los días de la semana (las tasas se recalculan aparte) */
+const CAMPOS_SUMA = [
+  'viajes_pagados', 'ganancia_total', 'ganancia_efectivo', 'ganancia_tarjeta', 'efectivo_conductor',
+  'impuesto', 'cargo_tag', 'recompensas', 'deduccion_plataforma', 'horas_en_linea', 'viajes_asignados',
+  'viajes_aceptados', 'viajes_finalizados', 'cancelados_pasajero', 'cancelados_conductor', 'cancelados_otros',
+  'viajes_finalizados_pagados', 'total_pagado_finalizados', 'km_con_viaje', 'horas_con_viaje',
+] as const
+
+type FilaDia = Omit<FilaDidi, 'id' | 'anio' | 'semana' | 'ganancias_importado_en' | 'viajes_importado_en' | 'patente_didi'> & {
+  fecha: string
+  patente: string | null
+  updated_at: string
+}
+
+const porcentaje = (parte: number | null, total: number | null) =>
+  parte !== null && total ? Math.round((parte / total) * 10000) / 100 : null
+
+/** Junta los días de cada conductor en una fila del período, igual que la de didi_semanal */
+function sumarDias(dias: FilaDia[], inicio: string, anio: number, semana: number): FilaDidi[] {
+  const porNombre = new Map<string, FilaDidi>()
+  const patentes = new Map<string, Map<string, number>>()
+  for (const d of dias) {
+    let f = porNombre.get(d.nombre_norm)
+    if (!f) {
+      f = {
+        id: `${inicio}-${d.nombre_norm}`, anio, semana,
+        nombre_didi: d.nombre_didi, nombre_norm: d.nombre_norm, conductor_id: d.conductor_id,
+        ...Object.fromEntries(CAMPOS_SUMA.map(c => [c, null])),
+        tasa_aceptacion: null, tasa_finalizacion: null,
+        ganancias_importado_en: null, viajes_importado_en: null,
+        importado_por: d.importado_por, conductor: d.conductor,
+      } as FilaDidi
+      porNombre.set(d.nombre_norm, f)
+    }
+    for (const c of CAMPOS_SUMA) {
+      const v = d[c]
+      if (v !== null && v !== undefined) f[c] = Math.round(((f[c] ?? 0) + Number(v)) * 100) / 100
+    }
+    if (d.patente) {
+      const cuenta = patentes.get(d.nombre_norm) ?? new Map<string, number>()
+      cuenta.set(d.patente, (cuenta.get(d.patente) ?? 0) + (d.viajes_pagados ?? 1))
+      patentes.set(d.nombre_norm, cuenta)
+    }
+    if (!f.ganancias_importado_en || d.updated_at > f.ganancias_importado_en) {
+      f.ganancias_importado_en = d.updated_at
+      f.viajes_importado_en = d.updated_at
+    }
+  }
+  // Tasas de la semana con los totales: aceptados / asignados y finalizados / aceptados (igual que DiDi)
+  const filas = [...porNombre.values()]
+  for (const f of filas) {
+    f.tasa_aceptacion = porcentaje(f.viajes_aceptados, f.viajes_asignados)
+    f.tasa_finalizacion = porcentaje(f.viajes_finalizados, f.viajes_aceptados)
+    const cuenta = patentes.get(f.nombre_norm)
+    f.patente_didi = cuenta ? [...cuenta.entries()].sort((a, b) => b[1] - a[1])[0][0] : null
+  }
+  return filas.sort((a, b) => (b.ganancia_total ?? -1) - (a.ganancia_total ?? -1))
+}
+
+/** Período elegido en pantalla: una semana ISO, un día o un rango (fechas AAAA-MM-DD) */
+export interface PeriodoDidi {
+  inicio: string
+  fin: string
+  /** Solo si el período es una semana completa (para usar lo importado por Excel si no hay días) */
+  anio?: number
+  semana?: number
+}
+
+/**
+ * Filas del período (de la sede elegida): la suma de los días de didi_historico o, si es una semana
+ * sin días cargados, lo importado en didi_semanal. null si las tablas todavía no existen.
+ */
+export async function cargarPeriodoDidi(periodo: PeriodoDidi, aplicarFiltroSede: FiltroSede): Promise<FilaDidi[] | null> {
+  const { inicio, fin, anio, semana } = periodo
+  const dias: FilaDia[] = []
+  for (let desde = 0; ; desde += 1000) {
+    const { data, error } = await aplicarFiltroSede(
+      (supabase.from('didi_historico') as any)
+        .select('*, conductor:conductores(nombres, apellidos, numero_dni, email)')
+        .gte('fecha', inicio)
+        .lte('fecha', fin),
+    ).order('id').range(desde, desde + 999)
+    if (error) {
+      if (esTablaFaltante(error)) break
+      throw error
+    }
+    dias.push(...(data || []))
+    if (!data || data.length < 1000) break
+  }
+  if (dias.length || anio === undefined || semana === undefined) return sumarDias(dias, inicio, anio ?? 0, semana ?? 0)
+
   const { data, error } = await aplicarFiltroSede(
     (supabase.from('didi_semanal') as any)
       .select('*, conductor:conductores(nombres, apellidos, numero_dni, email)')
@@ -221,8 +327,7 @@ export async function cargarSemanaDidi(anio: number, semana: number, aplicarFilt
       .eq('semana', semana),
   ).order('ganancia_total', { ascending: false, nullsFirst: false })
   if (error) {
-    const codigo = (error as { code?: string }).code
-    if (codigo === '42P01' || codigo === 'PGRST205') return null
+    if (esTablaFaltante(error)) return null
     throw error
   }
   return (data || []) as FilaDidi[]
@@ -287,7 +392,7 @@ export async function importarInformeDidi(params: {
   return { guardados: filas.length, sinCruzar }
 }
 
-/** Vincula a mano un nombre de DiDi con un conductor (y lo aplica a todas sus semanas). */
+/** Vincula a mano un nombre de DiDi con un conductor (y lo aplica a todas sus semanas y días). */
 export async function vincularConductorDidi(params: {
   nombreNorm: string
   nombreDidi: string
@@ -304,4 +409,8 @@ export async function vincularConductorDidi(params: {
     .update({ conductor_id: conductorId, updated_at: new Date().toISOString() })
     .eq('nombre_norm', nombreNorm)
   if (errorFilas) throw errorFilas
+  const { error: errorDias } = await (supabase.from('didi_historico') as any)
+    .update({ conductor_id: conductorId, updated_at: new Date().toISOString() })
+    .eq('nombre_norm', nombreNorm)
+  if (errorDias && !esTablaFaltante(errorDias)) throw errorDias
 }
