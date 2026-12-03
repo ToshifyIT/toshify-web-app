@@ -23,6 +23,8 @@ import { estadoMonotributo, faltantesMonotributo } from './monotributo'
 import { codigosCategoriaParaConductor, estadoLicencia, faltantesLicencia, licenciaSiNo } from './licenciaLead'
 import { faltantesEmergenciaLead, nombreContactoEmergenciaLead } from './contactoEmergencia'
 import { nombresDelLead } from './nombreLead'
+import { registrarIngresoBcra } from './ingresoBcra'
+import type { ExcepcionBcra } from './ingresoBcra'
 
 /**
  * Tope para la geocodificacion. Es una llamada a Google que puede quedarse sin
@@ -76,6 +78,8 @@ export interface ParametrosConversion {
   conductorExistente?: Record<string, unknown> | null
   /** Pantalla desde donde se convierte: queda en `leads.convertido_desde`. */
   origen: OrigenConversion
+  /** Excepción aprobada si el lead estaba en rojo en el BCRA (ver ingresoBcra.ts). */
+  excepcionBcra?: ExcepcionBcra | null
 }
 
 /** Desde dónde se convirtió el lead (sql/leads_convertido_desde.sql). */
@@ -89,6 +93,11 @@ export interface ResultadoConversion {
   reactivado: boolean
   /** Problema al copiar los documentos de Sellium Docs a la carpeta del conductor (la conversión se hizo igual). */
   avisoCarpeta?: string
+  /**
+   * false = el conductor quedó creado pero no se pudo guardar la traza del BCRA al
+   * ingresar (conductores_ingreso_bcra). Quien llama avisa.
+   */
+  trazaBcraGuardada: boolean
 }
 
 /**
@@ -620,5 +629,18 @@ async function convertirLeadAConductorSinFreno(
         },
     ).eq('id', lead.id)
 
-  return { conductorId, esFusion, reactivado, avisoCarpeta }
+  // Traza del BCRA con el que entra (alta o reingreso). Si ya era conductor activo no
+  // es un ingreso y no se registra.
+  let trazaBcraGuardada = true
+  if (conductorId && (!esFusion || reactivado)) {
+    trazaBcraGuardada = await registrarIngresoBcra({
+      conductorId,
+      leadId: lead.id,
+      sedeId: (conductorExistente?.sede_id as string | null | undefined) || lead.sede_id || sedeFallbackId || null,
+      tipo: esFusion ? 'reingreso' : 'alta',
+      excepcion: params.excepcionBcra ?? null,
+    })
+  }
+
+  return { conductorId, esFusion, reactivado, avisoCarpeta, trazaBcraGuardada }
 }

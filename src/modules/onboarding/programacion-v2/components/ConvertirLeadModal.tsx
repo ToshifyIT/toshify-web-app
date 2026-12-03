@@ -24,6 +24,7 @@ import {
   type CatalogosConversion,
   type OpcionCatalogo,
 } from '../../../leads/conversionLeadAConductor'
+import { avisarTrazaBcra, pedirExcepcionBcra } from '../../../leads/ingresoBcra'
 import { estadoMonotributo } from '../../../leads/monotributo'
 import { alertasLicencia, CATEGORIAS_LICENCIA_LEAD, clasesDeLicencia, licenciaSiNo, normalizarLicenciaAlGuardar } from '../../../leads/licenciaLead'
 import { PARENTESCOS_EMERGENCIA } from '../../../leads/contactoEmergencia'
@@ -425,18 +426,29 @@ export function ConvertirLeadModal({
       setPaso('Buscando conductor duplicado...')
       const conductorExistente = await buscarConductorExistente(lead)
 
+      // Si el lead está en rojo en el BCRA, pide la excepción con su motivo
+      setPaso('Revisando BCRA...')
+      const pedido = await pedirExcepcionBcra(lead.id, conductorExistente)
+      if (!pedido.seguir) {
+        setGuardando(false)
+        setPaso('')
+        return
+      }
+
       setPaso('Creando conductor...')
 
-      const { conductorId, esFusion, avisoCarpeta } = await convertirLeadAConductor({
+      const { conductorId, esFusion, avisoCarpeta, trazaBcraGuardada } = await convertirLeadAConductor({
         lead,
         catalogos,
         usuario,
         sedeFallbackId,
         conductorExistente,
         origen: 'programacion',
+        excepcionBcra: pedido.excepcion,
       })
 
       if (avisoCarpeta) showWarning('Documentos de Drive', avisoCarpeta)
+      if (!trazaBcraGuardada) avisarTrazaBcra()
       onConvertido(conductorId, lead.nombre_completo || 'Conductor', esFusion)
     } catch (e) {
       // El error se muestra DENTRO del modal, no en un Swal: asi el operador
