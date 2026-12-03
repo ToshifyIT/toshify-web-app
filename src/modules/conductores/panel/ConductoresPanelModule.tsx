@@ -16,7 +16,7 @@ import { GUIAS_ACTIVOS, agenteDelUsuario, claveEmail, homologarGuia } from '../.
 import { formatPlata, formatNumero } from '../../../utils/format'
 import { DataTable } from '../../../components/ui/DataTable'
 import { cabifyService } from '../../../services/cabifyService'
-import { cargarPanelConductores, cargarKmGeoPanel, type ConductorPanelRow } from './conductoresPanelService'
+import { cargarPanelConductores, cargarKmGeoPanel, type ConductorPanelRow, type DidiIngresos } from './conductoresPanelService'
 import { ConductorDetalleModal } from './ConductorDetalleModal'
 import { calificacionDesdeGuardada, calificarConductor, referenciaIngresos, type Calificacion, type ExtrasCalificacion } from './calificacionConductor'
 import { CalificacionCelda } from './CalificacionEstrellas'
@@ -77,17 +77,27 @@ const CARD_LABELS: Record<CardKey, string> = {
 // a separar los casos reales. Cambiar este numero es una linea.
 const UMBRAL_KM_PRODUCTIVO = 0.35
 
+// Km con viaje de las dos apps: KM-viaje asig de Cabify + KM-viaje de DiDi (2026-12-02).
+// El GPS (KM Geo) mide el auto con cualquier app: contar solo Cabify bajaba el % a
+// quien también maneja DiDi. null si ninguna de las dos tiene el dato.
+function kmConViajeApps(r: ConductorPanelRow): number | null {
+  const cabify = r.cabify?.kmAsignado
+  const didi = r.didi?.kmConViaje
+  if ((cabify === null || cabify === undefined) && (didi === null || didi === undefined)) return null
+  return (cabify ?? 0) + (didi ?? 0)
+}
+
 // Aprovechamiento del vehiculo: que parte de los km recorridos (GPS) se hizo
-// con un viaje asignado. null cuando falta alguna de las dos mediciones.
+// con un viaje asignado (Cabify + DiDi). null cuando falta alguna de las dos mediciones.
 function aprovechamientoKm(r: ConductorPanelRow): number | null {
   const geo = r.kmGeo
-  const asig = r.cabify?.kmAsignado
+  const asig = kmConViajeApps(r)
   if (geo === null || geo === undefined || geo <= 0) return null
-  if (asig === null || asig === undefined) return null
+  if (asig === null) return null
   return (asig / geo) * 100
 }
 
-// Sin GPS o sin cruce con Cabify no se marca: no hay con que comparar, y
+// Sin GPS o sin cruce con Cabify ni DiDi no se marca: no hay con que comparar, y
 // marcar por falta de dato seria peor que no marcar.
 function tieneAlertaKm(r: ConductorPanelRow): boolean {
   const pct = aprovechamientoKm(r)
@@ -383,6 +393,16 @@ export function ConductoresPanelModule() {
       [`KM total Cabify (${rangoCabifyLabel})`]: c.cabify && c.cabify.kmTotal !== null ? c.cabify.kmTotal : '',
       [`KM-viaje asig Cabify (${rangoCabifyLabel})`]: c.cabify && c.cabify.kmAsignado !== null ? c.cabify.kmAsignado : '',
       [`KM-viaje sin asig Cabify (${rangoCabifyLabel})`]: c.cabify && c.cabify.kmSinAsignar !== null ? c.cabify.kmSinAsignar : '',
+      [`Ingresos DiDi (${rangoCabifyLabel})`]: c.didi ? c.didi.gananciaTotal : '',
+      [`Viajes DiDi (${rangoCabifyLabel})`]: c.didi ? c.didi.viajesFinalizados : '',
+      [`Efectivo DiDi (${rangoCabifyLabel})`]: c.didi ? c.didi.cobroEfectivo : '',
+      [`App DiDi (${rangoCabifyLabel})`]: c.didi ? c.didi.cobroApp : '',
+      [`Peajes DiDi (${rangoCabifyLabel})`]: c.didi ? c.didi.peajes : '',
+      [`Recompensas DiDi (${rangoCabifyLabel})`]: c.didi ? c.didi.recompensas : '',
+      [`Comisión efectivo DiDi (${rangoCabifyLabel})`]: c.didi ? c.didi.comisionEfectivo : '',
+      [`Saldo DiDi (${rangoCabifyLabel})`]: c.didi ? c.didi.saldo : '',
+      [`Horas DiDi (${rangoCabifyLabel})`]: c.didi ? Number(c.didi.horasEnLinea.toFixed(1)) : '',
+      [`KM-viaje DiDi (${rangoCabifyLabel})`]: c.didi && c.didi.kmConViaje !== null ? c.didi.kmConViaje : '',
       [`KM Geo (${rangoCabifyLabel})`]: c.kmGeo ?? '',
       '% Aprovechamiento': aprovechamientoKm(c) !== null ? Number(aprovechamientoKm(c)!.toFixed(1)) : '',
       'Bajo Aprovechamiento': tieneAlertaKm(c) ? 'Sí' : 'No',
@@ -428,6 +448,16 @@ export function ConductoresPanelModule() {
       { wch: 22 }, // KM total Cabify
       { wch: 24 }, // KM-viaje asig Cabify
       { wch: 26 }, // KM-viaje sin asig Cabify
+      { wch: 22 }, // Ingresos DiDi
+      { wch: 20 }, // Viajes DiDi
+      { wch: 22 }, // Efectivo DiDi
+      { wch: 20 }, // App DiDi
+      { wch: 20 }, // Peajes DiDi
+      { wch: 24 }, // Recompensas DiDi
+      { wch: 28 }, // Comisión efectivo DiDi
+      { wch: 20 }, // Saldo DiDi
+      { wch: 18 }, // Horas DiDi
+      { wch: 22 }, // KM-viaje DiDi
       { wch: 20 }, // KM Geo
       { wch: 18 }, // % Aprovechamiento
       { wch: 24 }, // Bajo Aprovechamiento
@@ -499,7 +529,7 @@ export function ConductoresPanelModule() {
       // Header de texto (no función): así el DataTable le pone el filtro de columna
       accessorFn: (r) => (r.apps && r.apps.length ? r.apps.join(' + ') : 'Sin cuenta relacionada'),
       header: 'App',
-      meta: { info: 'Cabify: tiene la cuenta relacionada (figura en el histórico de Cabify de las últimas 9 semanas). DiDi: pagó por DiDi la última semana cerrada (todavía no hay API de DiDi); en gris si es la última vez conocida' },
+      meta: { info: 'Cabify: tiene la cuenta relacionada (figura en el histórico de Cabify de las últimas 9 semanas). DiDi: tiene la cuenta relacionada (figura en los datos del robot DiDi Fleet de las últimas 9 semanas) o pagó por DiDi la última semana cerrada; en gris si es solo por un pago anterior' },
       cell: ({ row }) => {
         const apps = row.original.apps
         if (apps === undefined) return <span className="cpanel-num cpanel-nulo">…</span>
@@ -507,7 +537,7 @@ export function ConductoresPanelModule() {
           // Sin pagos por Cabify ni DiDi en las últimas semanas: alerta de cuenta no relacionada
           return (
             <span
-              title="Sin cuenta relacionada: no figura en el histórico de Cabify ni tiene pagos por DiDi en las últimas 9 semanas"
+              title="Sin cuenta relacionada: no figura en el histórico de Cabify ni en el de DiDi, ni tiene pagos por DiDi en las últimas 9 semanas"
               style={{ display: 'inline-flex', color: '#D97706' }}
             >
               <AlertTriangle size={15} aria-label="Sin cuenta relacionada" />
@@ -520,6 +550,7 @@ export function ConductoresPanelModule() {
           <AppBadges
             apps={{ cabify: apps.includes('Cabify'), didi: apps.includes('DiDi'), ultimaSemana: row.original.appsUltimaSemana }}
             cabifyPorCuenta
+            didiPorCuenta={row.original.didiPorCuenta}
             size="xs"
           />
         )
@@ -928,6 +959,45 @@ export function ConductoresPanelModule() {
         return <span className="cpanel-num">{fmtKm(c.kmSinAsignar)}</span>
       },
     },
+    // --- Ingresos DiDi de la semana en curso (2026-12-02) ---
+    // Fuente: didi_historico (robot DiDi Fleet, día por día), la misma que Integraciones >
+    // DiDi; misma semana que el bloque de Cabify. Sin días de DiDi -> '—'.
+    ...([
+      { id: 'monto_didi_ingresos', header: 'Ingresos DiDi', valor: (d: DidiIngresos) => d.gananciaTotal, plata: true, info: 'Ganancias totales del conductor en DiDi' },
+      { id: 'cantidad_viajes_didi', header: 'Viajes DiDi', valor: (d: DidiIngresos) => d.viajesFinalizados, plata: false, info: 'Viajes finalizados en DiDi' },
+      { id: 'monto_didi_efectivo', header: 'Efectivo DiDi', valor: (d: DidiIngresos) => d.cobroEfectivo, plata: true, info: 'Efectivo que cobró el conductor en mano' },
+      { id: 'monto_didi_app', header: 'App DiDi', valor: (d: DidiIngresos) => d.cobroApp, plata: true, info: 'Ganancias de los viajes pagados con tarjeta' },
+      { id: 'monto_didi_peajes', header: 'Peajes DiDi', valor: (d: DidiIngresos) => d.peajes, plata: true, info: 'Cargo por TAG' },
+      { id: 'monto_didi_recompensas', header: 'Recompensas DiDi', valor: (d: DidiIngresos) => d.recompensas, plata: true, info: 'Bonos e incentivos de DiDi: suman al saldo de la billetera' },
+      { id: 'monto_didi_comision_efectivo', header: 'Comisión efectivo DiDi', valor: (d: DidiIngresos) => d.comisionEfectivo, plata: true, info: 'Efectivo cobrado − ganancias en efectivo. DiDi no la puede cobrar del efectivo (lo tiene el conductor): la descuenta de la tarjeta y las recompensas' },
+      { id: 'monto_didi_saldo', header: 'Saldo DiDi', valor: (d: DidiIngresos) => d.saldo, plata: true, info: 'Tarjeta + recompensas − comisión del efectivo: lo máximo que DiDi puede mandar el lunes (hasta la renta). Negativo = queda debiendo y se descuenta la semana siguiente' },
+      { id: 'horas_didi', header: 'Horas DiDi', valor: (d: DidiIngresos) => d.horasEnLinea, plata: false, info: 'Horas en línea en DiDi' },
+    ] as const).map((c): ColumnDef<ConductorPanelRow> => ({
+      id: c.id,
+      accessorFn: (r) => (r.didi ? c.valor(r.didi) : null),
+      header: c.header,
+      meta: { info: `${c.info} (${rangoCabifyLabel})` },
+      sortingFn: (a, b) => (a.original.didi ? c.valor(a.original.didi) : -Infinity) - (b.original.didi ? c.valor(b.original.didi) : -Infinity),
+      cell: ({ row }) => {
+        const d = row.original.didi
+        if (!d) return <span className="cpanel-num cpanel-nulo" title="Sin datos de DiDi vinculados a este conductor en la semana">—</span>
+        const v = c.valor(d)
+        const texto = c.plata ? formatPlata(v) : c.id === 'horas_didi' ? formatNumero(v, 1) : String(v)
+        return <span className={`cpanel-num${c.id === 'monto_didi_saldo' && v < 0 ? ' cpanel-alerta-km' : ''}`}>{texto}</span>
+      },
+    })),
+    {
+      id: 'km_didi_viaje',
+      accessorFn: (r) => r.didi?.kmConViaje ?? null,
+      header: 'KM-viaje DiDi',
+      meta: { info: 'Km de los viajes finalizados en DiDi (distancia del pedido, origen → destino; no es GPS). DiDi no informa km totales ni km sin viaje' },
+      sortingFn: (a, b) => (a.original.didi?.kmConViaje ?? -1) - (b.original.didi?.kmConViaje ?? -1),
+      cell: ({ row }) => {
+        const d = row.original.didi
+        if (!d || d.kmConViaje === null) return <span className="cpanel-num cpanel-nulo">—</span>
+        return <span className="cpanel-num">{fmtKm(d.kmConViaje)}</span>
+      },
+    },
     {
       id: 'km_geo',
       accessorFn: (r) => r.kmGeo ?? null,
@@ -961,13 +1031,13 @@ export function ConductoresPanelModule() {
       cell: ({ row }) => {
         const pct = aprovechamientoKm(row.original)
         if (pct === null) {
-          return <span className="cpanel-num cpanel-nulo" title="Falta el dato de GPS o el cruce con Cabify">—</span>
+          return <span className="cpanel-num cpanel-nulo" title="Falta el dato de GPS o los km con viaje de Cabify / DiDi">—</span>
         }
         const alerta = pct < UMBRAL_KM_PRODUCTIVO * 100
         return (
           <span
             className={`cpanel-num${alerta ? ' cpanel-alerta-km' : ''}`}
-            title={`${Math.round(pct)}% de los km recorridos fue con viaje asignado (umbral de alerta: ${Math.round(UMBRAL_KM_PRODUCTIVO * 100)}%)`}>
+            title={`${Math.round(pct)}% de los km recorridos fue con viaje asignado en Cabify o DiDi (umbral de alerta: ${Math.round(UMBRAL_KM_PRODUCTIVO * 100)}%)`}>
             {formatNumero(pct, 1)}%
           </span>
         )
