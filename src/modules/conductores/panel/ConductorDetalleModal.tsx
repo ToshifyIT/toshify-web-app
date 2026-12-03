@@ -11,12 +11,13 @@ import { X, AlertTriangle, Wallet, Gauge, Receipt, Info, ShieldCheck, BadgeCheck
 import { supabase } from '../../../lib/supabase'
 import { formatPlata, formatNumero } from '../../../utils/format'
 import { calcularKmSemanasConductor, type KmSemanaConductor } from '../../portal/kmRecorridos'
-import { cargarMultasConductor, cargarFacturacionConductor, cargarResumenExtra, cargarExcesoKmConductor, cargarAsignacionesConductor, cargarHistorialBajasConductor, cargarGarantiaConductor, cargarKardexSaldoConductor, cargarRendimientoCabifyConductor, calcularResumenGarantia, saldoActualKardex, ESTADO_GARANTIA_UI, type MultaDetalle, type FacturacionSemana, type ResumenExtra, type ExcesoKmConductor, type AsignacionHist, type BajaHist, type GarantiaKardex, type SaldoKardex, type CabifySemanaRend } from './conductorDetalleService'
+import { cargarMultasConductor, cargarFacturacionConductor, cargarResumenExtra, cargarExcesoKmConductor, cargarAsignacionesConductor, cargarHistorialBajasConductor, cargarGarantiaConductor, cargarKardexSaldoConductor, cargarRendimientoCabifyConductor, cargarRendimientoDidiConductor, calcularResumenGarantia, saldoActualKardex, ESTADO_GARANTIA_UI, type MultaDetalle, type FacturacionSemana, type ResumenExtra, type ExcesoKmConductor, type AsignacionHist, type BajaHist, type GarantiaKardex, type SaldoKardex, type CabifySemanaRend, type DidiSemanaRend } from './conductorDetalleService'
 import type { ConductorPanelRow } from './conductoresPanelService'
 import { SemanaDetalleModal } from './SemanaDetalleModal'
 import { SaldoHistorialTab } from './SaldoHistorialTab'
 import { GarantiaHistorialTab } from './GarantiaHistorialTab'
 import { RendimientoCabifyTab } from './RendimientoCabifyTab'
+import { RendimientoDidiTab } from './RendimientoDidiTab'
 import { ToshipassConductorTab } from './ToshipassConductorTab'
 import { ComparacionSemana } from '../../../components/ui/ComparacionSemana'
 import { analizarRegimenToshipass, CODIGO_TOSHIPASS, type RegimenToshipass } from '../../facturacion/utils/toshipass'
@@ -30,7 +31,7 @@ import { formatFecha } from '../../../utils/format'
 import { hoyART } from '../../../utils/fechaArgentina'
 
 // Orden de las pestañas tal como se muestran en la barra (izq -> der).
-export type Tab = 'cobranza' | 'facturacion' | 'saldo' | 'garantia' | 'toshipass' | 'multas' | 'km' | 'cabify' | 'asignaciones' | 'bajas' | 'calificacion' | 'incidencias'
+export type Tab = 'cobranza' | 'facturacion' | 'saldo' | 'garantia' | 'toshipass' | 'multas' | 'km' | 'cabify' | 'didi' | 'asignaciones' | 'bajas' | 'calificacion' | 'incidencias'
 
 // Etiqueta legible de turno/horario y estados para los historiales.
 function horarioLabel(h: string | null): string {
@@ -119,6 +120,9 @@ export function ConductorDetalleModal({
   // no bloquea al resto del modal ni a los KPIs.
   const [cabifySemanas, setCabifySemanas] = useState<CabifySemanaRend[]>([])
   const [cabifyLoading, setCabifyLoading] = useState(true)
+  // Rendimiento DiDi semana a semana (didi_historico), igual que Cabify.
+  const [didiSemanas, setDidiSemanas] = useState<DidiSemanaRend[]>([])
+  const [didiLoading, setDidiLoading] = useState(true)
   const [loading, setLoading] = useState(true)
   const [kmLoading, setKmLoading] = useState(true)
   const [semanaSel, setSemanaSel] = useState<FacturacionSemana | null>(null)
@@ -128,6 +132,17 @@ export function ConductorDetalleModal({
   // Conversación de Intercom del conductor: undefined = buscando, null = no tiene.
   // Se consulta aparte porque la fila del panel (ConductorPanelRow) no la trae.
   const [idConversation, setIdConversation] = useState<string | null | undefined>(undefined)
+
+  // Pestañas de rendimiento por app (2026-12-03): solo Cabify si tiene Cabify, solo DiDi si
+  // tiene DiDi, las dos si tiene las dos. Se decide con los datos de cada app; mientras
+  // cargan, con la columna App del panel (si no viene, se muestra hasta saber).
+  const verCabify = cabifyLoading ? (conductor.apps?.includes('Cabify') ?? true) : cabifySemanas.length > 0
+  const verDidi = didiLoading ? (conductor.apps?.includes('DiDi') ?? true) : didiSemanas.length > 0
+  // Si la pestaña elegida deja de mostrarse, pasa a la de la otra app (o a Multas)
+  useEffect(() => {
+    if (tab === 'cabify' && !verCabify) setTab(verDidi ? 'didi' : 'multas')
+    else if (tab === 'didi' && !verDidi) setTab(verCabify ? 'cabify' : 'multas')
+  }, [tab, verCabify, verDidi])
 
   useEffect(() => {
     if (!mostrarIntercom) return
@@ -219,6 +234,13 @@ export function ConductorDetalleModal({
       .then(sem => { if (vivo) setCabifySemanas(sem) })
       .catch(() => { if (vivo) setCabifySemanas([]) })
       .finally(() => { if (vivo) setCabifyLoading(false) })
+
+    // Rendimiento DiDi (histórico semanal de didi_historico), también en paralelo.
+    setDidiLoading(true)
+    cargarRendimientoDidiConductor(conductor.id)
+      .then(sem => { if (vivo) setDidiSemanas(sem) })
+      .catch(() => { if (vivo) setDidiSemanas([]) })
+      .finally(() => { if (vivo) setDidiLoading(false) })
 
     // KM en paralelo y sin bloquear: es el cálculo más pesado (recorre viajes GPS).
     // Alimenta solo la pestaña Km y el KPI "Km última semana".
@@ -498,7 +520,8 @@ export function ConductorDetalleModal({
           )}
           <button className={tab === 'multas' ? 'active' : ''} onClick={() => setTab('multas')}>Multas</button>
           <button className={tab === 'km' ? 'active' : ''} onClick={() => setTab('km')}>Km recorridos</button>
-          <button className={tab === 'cabify' ? 'active' : ''} onClick={() => setTab('cabify')}>Rendimiento Cabify</button>
+          {verCabify && <button className={tab === 'cabify' ? 'active' : ''} onClick={() => setTab('cabify')}>Rendimiento Cabify</button>}
+          {verDidi && <button className={tab === 'didi' ? 'active' : ''} onClick={() => setTab('didi')}>Rendimiento DiDi</button>}
           <button className={tab === 'asignaciones' ? 'active' : ''} onClick={() => setTab('asignaciones')}>Asignaciones</button>
           <button className={tab === 'bajas' ? 'active' : ''} onClick={() => setTab('bajas')}>Bajas</button>
           <button className={tab === 'incidencias' ? 'active' : ''} onClick={() => setTab('incidencias')}>Incidencias</button>
@@ -539,6 +562,9 @@ export function ConductorDetalleModal({
             /* Rendimiento Cabify: histórico semanal + semana en curso (misma fuente
                que Integraciones > Cabify y que la columna del panel). */
             <RendimientoCabifyTab data={cabifySemanas} loading={cabifyLoading} kmSemanas={km} />
+          ) : tab === 'didi' ? (
+            /* Rendimiento DiDi: mismo formato, de didi_historico (robot DiDi Fleet). */
+            <RendimientoDidiTab data={didiSemanas} loading={didiLoading} kmSemanas={km} />
           ) : loading ? (
             <Spinner size="sm" message="Cargando…" />
           ) : tab === 'multas' ? (

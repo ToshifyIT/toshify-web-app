@@ -468,8 +468,9 @@ export function ConductoresModule() {
 
   const [historialConductor, setHistorialConductor] = useState<{ id: string; nombre: string } | null>(null);
 
-  const { canCreateInMenu, canEditInMenu, canDeleteInMenu, isAdmin } = usePermissions();
+  const { canCreateInMenu, canEditInMenu, canDeleteInMenu, isAdmin, getRoleName } = usePermissions();
   const { profile } = useAuth();
+  const editaCapitan = puedeEditarCapitan(getRoleName());
 
   // Permisos específicos para el menú de conductores
   const canCreate = canCreateInMenu("conductores");
@@ -1490,7 +1491,8 @@ export function ConductoresModule() {
     Object.assign(newErrors, erroresEmergenciaConductor(formData));
     if (!formData.estado_id) newErrors.estado_id = 'Debe seleccionar un estado';
     // Guía obligatorio (solo si la columna existe, ver sql/conductores_guia.sql)
-    if (formData.guia !== undefined && !formData.guia.trim()) newErrors.guia = 'Requerido';
+    // Solo se exige a quien puede cambiarlo; los demás guardan sin tocar el capitán.
+    if (editaCapitan && formData.guia !== undefined && !formData.guia.trim()) newErrors.guia = 'Requerido';
     if (formData.referido === true && !formData.embajador_id) {
       newErrors.embajador_id = 'Seleccione el conductor embajador';
     }
@@ -1959,8 +1961,8 @@ export function ConductoresModule() {
         ...(formData.telefono_secundario !== undefined ? { telefono_secundario: formData.telefono_secundario.trim() || null } : {}),
         // Mail personal / respaldo (sql/conductores_correo_personal.sql): solo si la columna existe
         ...(formData.correo_personal !== undefined ? { correo_personal: formData.correo_personal.trim() || null } : {}),
-        // Guía (sql/conductores_guia.sql): solo si la columna existe; vacío = se borra
-        ...(formData.guia !== undefined ? { guia: formData.guia.replace(/\s+/g, ' ').trim() || null } : {}),
+        // Guía (sql/conductores_guia.sql): solo si la columna existe y el rol puede cambiarlo; vacío = se borra
+        ...(editaCapitan && formData.guia !== undefined ? { guia: formData.guia.replace(/\s+/g, ' ').trim() || null } : {}),
         email: formData.email || null,
         direccion: formData.direccion || null,
         direccion_lat: formData.direccion_lat,
@@ -4335,6 +4337,16 @@ const PESTANA_DE_CAMPO: Record<string, PestanaEdicion> = {
   url_documentacion: 'documentacion', ibutton: 'documentacion',
 }
 
+/**
+ * Quién puede cambiar el capitán de un conductor: admin, admin logístico (adm_logistico) y coordinadores.
+ * El rol se compara sin mayúsculas, tildes ni espacios ("Admin Logístico" = "adm_logistico").
+ */
+const ROLES_EDITAN_CAPITAN = ['admin', 'adm_logistico', 'admin_logistico']
+function puedeEditarCapitan(rol: string): boolean {
+  const r = (rol || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim().replace(/\s+/g, '_')
+  return ROLES_EDITAN_CAPITAN.includes(r) || r.startsWith('coordinador')
+}
+
 function ModalEditar({
   formData,
   setFormData,
@@ -4357,6 +4369,7 @@ function ModalEditar({
   loadingImpacto,
   onVerImpactoDetalle,
 }: any) {
+  const editaCapitan = puedeEditarCapitan(usePermissions().getRoleName());
   const [pestana, setPestana] = useState<PestanaEdicion>('personal')
 
   // Fechas de obtención de la licencia (ver licenciaConductor.ts): B1, D1 o la general de Otros
@@ -4937,7 +4950,7 @@ function ModalEditar({
                 className={`form-input ${editErrors.guia ? 'input-error' : ''}`}
                 value={formData.guia}
                 onChange={(e) => setFormData({ ...formData, guia: e.target.value })}
-                disabled={saving}
+                disabled={saving || !editaCapitan}
               >
                 <option value="">Elegí el capitán</option>
                 {GUIAS_CONDUCTOR.map(g => <option key={g} value={g}>{g}</option>)}

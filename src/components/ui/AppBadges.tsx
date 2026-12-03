@@ -17,9 +17,11 @@ interface AppBadgesProps {
    * El gris de «última conocida» queda solo para DiDi. (Panel de conductores)
    */
   cabifyPorCuenta?: boolean
+  /** Con cabifyPorCuenta: DiDi también sale de la cuenta relacionada (datos del robot DiDi Fleet) */
+  didiPorCuenta?: boolean
 }
 
-export function AppBadges({ apps, size = 'sm', sinDato = null, cabifyPorCuenta = false }: AppBadgesProps) {
+export function AppBadges({ apps, size = 'sm', sinDato = null, cabifyPorCuenta = false, didiPorCuenta = false }: AppBadgesProps) {
   if (!apps?.cabify && !apps?.didi) {
     return sinDato === null ? null : <span style={{ color: 'var(--text-tertiary)' }}>{sinDato}</span>
   }
@@ -33,8 +35,10 @@ export function AppBadges({ apps, size = 'sm', sinDato = null, cabifyPorCuenta =
         {apps?.cabify && <span title="Tiene la cuenta relacionada en Cabify"><LogoCabify alto={alto} /></span>}
         {apps?.didi && (
           <span
-            style={{ display: 'inline-flex', ...(esUltima ? gris : {}) }}
-            title={esUltima ? `Sin pagos por DiDi la semana pasada. Última vez: ${apps?.ultimaSemana}` : 'Pagó por DiDi la semana pasada'}
+            style={{ display: 'inline-flex', ...(esUltima && !didiPorCuenta ? gris : {}) }}
+            title={didiPorCuenta
+              ? 'Tiene la cuenta relacionada en DiDi'
+              : esUltima ? `Sin pagos por DiDi la semana pasada. Última vez: ${apps?.ultimaSemana}` : 'Pagó por DiDi la semana pasada'}
           >
             <LogoDidi alto={alto} />
           </span>

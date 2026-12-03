@@ -1292,3 +1292,133 @@ export async function cargarRendimientoCabifyConductor(
   semanas.sort((a, b) => b.inicio.localeCompare(a.inicio))
   return semanas
 }
+
+// =====================================================
+// RENDIMIENTO DIDI (2026-12-03): mismo formato que Rendimiento Cabify
+// =====================================================
+// Fuente: didi_historico (una fila por conductor y día), que carga el robot DiDi Fleet
+// del servidor; la misma que Integraciones > DiDi y que las columnas DiDi del panel.
+// El cruce es por conductor_id (vínculo de didi_conductores), sin buscar por nombre.
+// DiDi no da km totales ni km sin viaje: solo los km de los viajes finalizados.
+
+export interface DidiDiaRend {
+  fecha: string                 // yyyy-MM-dd
+  gananciaTotal: number         // ganancia_total
+  viajes: number                // viajes_finalizados
+  cobroEfectivo: number         // efectivo_conductor: el efectivo que cobró en mano
+  cobroApp: number              // ganancia_tarjeta: ganancias de viajes pagados con tarjeta
+  peajes: number                // cargo_tag
+  recompensas: number
+  // Comisión de los viajes en efectivo (efectivo − ganancias en efectivo): DiDi la
+  // descuenta de la tarjeta y las recompensas, porque el efectivo lo tiene el conductor.
+  comisionEfectivo: number
+  // Tarjeta + recompensas − comisión del efectivo: lo que queda en la billetera de DiDi
+  // (lo máximo que manda el lunes, hasta la renta). Negativo = queda debiendo.
+  saldo: number
+  horasEnLinea: number
+  kmViaje: number | null        // km_con_viaje (origen -> destino, no GPS)
+}
+
+export interface DidiSemanaRend extends DidiDiaRend {
+  key: string                   // `${anio}-${semana}`
+  anio: number
+  semana: number                // semana ISO del lunes
+  inicio: string                // yyyy-MM-dd (lunes)
+  fin: string                   // yyyy-MM-dd (domingo)
+  enCurso: boolean              // la semana que corre hoy: el acumulado es parcial
+  dias: DidiDiaRend[]           // días con datos, del más viejo al más nuevo
+}
+
+interface DidiHistRow {
+  fecha: string
+  ganancia_total: number | null
+  viajes_finalizados: number | null
+  efectivo_conductor: number | null
+  ganancia_efectivo: number | null
+  ganancia_tarjeta: number | null
+  cargo_tag: number | null
+  recompensas: number | null
+  horas_en_linea: number | null
+  km_con_viaje: number | null
+}
+
+const didiVacio = (fecha: string): DidiDiaRend => ({
+  fecha, gananciaTotal: 0, viajes: 0, cobroEfectivo: 0, cobroApp: 0, peajes: 0,
+  recompensas: 0, comisionEfectivo: 0, saldo: 0, horasEnLinea: 0, kmViaje: null,
+})
+
+function sumarDidi(acc: DidiDiaRend, d: DidiDiaRend): void {
+  acc.gananciaTotal += d.gananciaTotal
+  acc.viajes += d.viajes
+  acc.cobroEfectivo += d.cobroEfectivo
+  acc.cobroApp += d.cobroApp
+  acc.peajes += d.peajes
+  acc.recompensas += d.recompensas
+  acc.comisionEfectivo += d.comisionEfectivo
+  acc.saldo += d.saldo
+  acc.horasEnLinea += d.horasEnLinea
+  acc.kmViaje = sumKm(acc.kmViaje, d.kmViaje)
+}
+
+export async function cargarRendimientoDidiConductor(conductorId: string): Promise<DidiSemanaRend[]> {
+  const { data, error } = await (supabase.from('didi_historico') as any)
+    .select('fecha, ganancia_total, viajes_finalizados, efectivo_conductor, ganancia_efectivo, ganancia_tarjeta, cargo_tag, recompensas, horas_en_linea, km_con_viaje')
+    .eq('conductor_id', conductorId)
+    .order('fecha', { ascending: false })
+    .limit(5000)
+  // Si la tabla no existe o falla, la pestaña queda vacía en vez de tumbar el modal.
+  if (error) return []
+
+  // Suma por día (el mismo conductor puede tener dos nombres en DiDi vinculados a él)
+  const porDia = new Map<string, DidiDiaRend>()
+  for (const r of (data || []) as DidiHistRow[]) {
+    const fecha = String(r.fecha || '').slice(0, 10)
+    if (!fecha) continue
+    const efectivo = numCabify(r.efectivo_conductor)
+    const tarjeta = numCabify(r.ganancia_tarjeta)
+    const recompensas = numCabify(r.recompensas)
+    const comision = efectivo - numCabify(r.ganancia_efectivo)
+    const acc = porDia.get(fecha) || didiVacio(fecha)
+    sumarDidi(acc, {
+      fecha,
+      gananciaTotal: numCabify(r.ganancia_total),
+      viajes: numCabify(r.viajes_finalizados),
+      cobroEfectivo: efectivo,
+      cobroApp: tarjeta,
+      peajes: numCabify(r.cargo_tag),
+      recompensas,
+      comisionEfectivo: comision,
+      saldo: tarjeta + recompensas - comision,
+      horasEnLinea: numCabify(r.horas_en_linea),
+      kmViaje: kmCabify(r.km_con_viaje),
+    })
+    porDia.set(fecha, acc)
+  }
+
+  // Semanas lunes-domingo, igual que Rendimiento Cabify (hoy con la hora local)
+  const ahora = new Date()
+  const dosDig = (n: number) => String(n).padStart(2, '0')
+  const hoyLunes = isoDia(lunesDe(`${ahora.getFullYear()}-${dosDig(ahora.getMonth() + 1)}-${dosDig(ahora.getDate())}`))
+  const porSemana = new Map<string, DidiSemanaRend>()
+  for (const dia of porDia.values()) {
+    const lunes = lunesDe(dia.fecha)
+    const domingo = new Date(lunes); domingo.setUTCDate(domingo.getUTCDate() + 6)
+    const inicio = isoDia(lunes)
+    const semana = semanaISO(lunes)
+    const jueves = new Date(lunes); jueves.setUTCDate(jueves.getUTCDate() + 3)
+    const anio = jueves.getUTCFullYear()
+    const key = `${anio}-${semana}`
+    let s = porSemana.get(key)
+    if (!s) {
+      s = { ...didiVacio(inicio), key, anio, semana, inicio, fin: isoDia(domingo), enCurso: inicio === hoyLunes, dias: [] }
+      porSemana.set(key, s)
+    }
+    sumarDidi(s, dia)
+    s.dias.push(dia)
+  }
+
+  const semanas = Array.from(porSemana.values())
+  for (const s of semanas) s.dias.sort((a, b) => a.fecha.localeCompare(b.fecha))
+  semanas.sort((a, b) => b.inicio.localeCompare(a.inicio))
+  return semanas
+}

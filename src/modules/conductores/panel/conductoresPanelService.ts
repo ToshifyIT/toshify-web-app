@@ -44,6 +44,27 @@ export interface CabifyIngresos {
   kmSinAsignar: number | null  // km_sin_viaje: conectado pero sin viaje asignado
 }
 
+// Ingresos de DiDi del periodo (2026-12-02): suma de los días de didi_historico, que carga
+// el robot DiDi Fleet (sql/didi_historico.sql), la misma fuente que Integraciones > DiDi.
+// El cruce es por conductor_id (vínculo de didi_conductores), no por nombre.
+// DiDi no da km totales ni km sin viaje: solo los km de los viajes finalizados.
+export interface DidiIngresos {
+  gananciaTotal: number        // ganancia_total (Ganancias totales del conductor)
+  viajesFinalizados: number
+  cobroEfectivo: number        // efectivo_conductor: el efectivo que cobró en mano
+  cobroApp: number             // ganancia_tarjeta: ganancias de viajes pagados con tarjeta
+  peajes: number               // cargo_tag
+  recompensas: number
+  // Comisión de DiDi por los viajes en efectivo = efectivo cobrado − ganancias en efectivo.
+  // DiDi no la puede cobrar del efectivo (lo tiene el conductor): la descuenta de la tarjeta.
+  comisionEfectivo: number
+  // Lo que queda en la billetera de DiDi = tarjeta + recompensas − comisión del efectivo.
+  // Es lo máximo que DiDi puede mandar el lunes (hasta la renta); negativo = queda debiendo.
+  saldo: number
+  horasEnLinea: number
+  kmConViaje: number | null    // km_con_viaje: distancia origen -> destino de los viajes
+}
+
 export interface ConductorPanelRow {
   id: string
   nombre: string
@@ -98,8 +119,13 @@ export interface ConductorPanelRow {
   // undefined = no se pidieron (el llamador no paso opciones.cabify).
   // null      = se pidieron, pero el conductor no cruzo con ningun registro Cabify.
   cabify?: CabifyIngresos | null
-  /** Apps con las que trabajó la última semana cerrada (hoy solo 'Cabify'; DiDi más adelante). */
+  // --- Ingresos DiDi (opcional, misma semana que Cabify) ---
+  // undefined = no se pidieron; null = se pidieron y el conductor no tiene días de DiDi.
+  didi?: DidiIngresos | null
+  /** Apps con las que trabaja: Cabify y DiDi por la cuenta relacionada, DiDi también por el pago. */
   apps?: string[]
+  /** DiDi sale de la cuenta relacionada (figura en didi_historico), no del pago */
+  didiPorCuenta?: boolean
   /** Si `apps` es la última app conocida (sin pagos por app la semana pasada): su semana, «S45/2026» */
   appsUltimaSemana?: string
   // Km de GPS de la semana de Cabify. undefined si no se pidio Cabify;
@@ -190,6 +216,86 @@ async function cargarCuentasCabify(desde: string): Promise<CuentaCabify[]> {
   }
 }
 
+interface DiaDidi {
+  conductor_id: string
+  ganancia_total: number | null
+  viajes_finalizados: number | null
+  efectivo_conductor: number | null
+  ganancia_efectivo: number | null
+  ganancia_tarjeta: number | null
+  cargo_tag: number | null
+  recompensas: number | null
+  horas_en_linea: number | null
+  km_con_viaje: number | null
+}
+
+// Ingresos DiDi por conductor entre `inicio` y `fin` (AAAA-MM-DD): suma de sus días de
+// didi_historico de la sede. Solo los días ya vinculados a un conductor. Tolerante: si la
+// tabla no existe o falla, null y las columnas quedan en blanco.
+async function cargarDidiPeriodo(
+  inicio: string,
+  fin: string,
+  sedeId: string | null | undefined,
+  reales: string[] | null,
+): Promise<Map<string, DidiIngresos> | null> {
+  try {
+    const dias = await fetchAll<DiaDidi>((from, to) => {
+      let q = (supabase.from('didi_historico') as any)
+        .select('conductor_id, ganancia_total, viajes_finalizados, efectivo_conductor, ganancia_efectivo, ganancia_tarjeta, cargo_tag, recompensas, horas_en_linea, km_con_viaje')
+        .not('conductor_id', 'is', null)
+        .gte('fecha', inicio)
+        .lte('fecha', fin)
+      q = filtrarSede(q, sedeId, reales)
+      return q.order('id').range(from, to)
+    })
+    const n = (v: number | null) => Number(v) || 0
+    const porConductor = new Map<string, DidiIngresos>()
+    for (const d of dias) {
+      const prev = porConductor.get(d.conductor_id) ?? {
+        gananciaTotal: 0, viajesFinalizados: 0, cobroEfectivo: 0, cobroApp: 0, peajes: 0,
+        recompensas: 0, comisionEfectivo: 0, saldo: 0, horasEnLinea: 0, kmConViaje: null,
+      }
+      prev.gananciaTotal += n(d.ganancia_total)
+      prev.viajesFinalizados += n(d.viajes_finalizados)
+      prev.cobroEfectivo += n(d.efectivo_conductor)
+      prev.cobroApp += n(d.ganancia_tarjeta)
+      prev.peajes += n(d.cargo_tag)
+      prev.recompensas += n(d.recompensas)
+      prev.comisionEfectivo += n(d.efectivo_conductor) - n(d.ganancia_efectivo)
+      prev.horasEnLinea += n(d.horas_en_linea)
+      prev.kmConViaje = sumKmPanel(prev.kmConViaje, d.km_con_viaje)
+      prev.saldo = prev.cobroApp + prev.recompensas - prev.comisionEfectivo
+      porConductor.set(d.conductor_id, prev)
+    }
+    return porConductor
+  } catch (err) {
+    console.warn('[panel] No se pudieron cargar los datos de DiDi:', err)
+    return null
+  }
+}
+
+// Conductores con cuenta de DiDi relacionada: figuran en didi_historico desde `desde`
+// (misma ventana de 9 semanas que Cabify). Si falla, ninguno.
+async function cargarCuentasDidi(
+  desde: string,
+  sedeId: string | null | undefined,
+  reales: string[] | null,
+): Promise<Set<string>> {
+  try {
+    const filas = await fetchAll<{ conductor_id: string }>((from, to) => {
+      let q = (supabase.from('didi_historico') as any)
+        .select('conductor_id')
+        .not('conductor_id', 'is', null)
+        .gte('fecha', desde)
+      q = filtrarSede(q, sedeId, reales)
+      return q.order('id').range(from, to)
+    })
+    return new Set(filas.map(f => f.conductor_id))
+  } catch {
+    return new Set()
+  }
+}
+
 interface RawConductor {
   id: string
   nombres: string | null
@@ -275,17 +381,24 @@ export async function cargarKmGeoPanel(
  * Apps de la fila (2026-11-18):
  *  - Cabify: si tiene la cuenta relacionada en Cabify (figura en cabify_historico en las
  *    últimas 9 semanas). Es más seguro que el pago.
- *  - DiDi: por los pagos (todavía no hay API de DiDi), misma regla que Facturación. Si
- *    la semana pasada no pagó por DiDi, es la última conocida y se ve en gris.
+ *  - DiDi (2026-12-02): si tiene la cuenta relacionada (figura en didi_historico, los datos
+ *    del robot DiDi Fleet, en las últimas 9 semanas), igual que Cabify. Si no, por los pagos,
+ *    misma regla que Facturación: si la semana pasada no pagó por DiDi, es la última conocida
+ *    y se ve en gris.
  */
 function appsDelConductor(
   pago: Parameters<typeof etiquetasApps>[0],
   hayDatosPago: boolean,
   tieneCuentaCabify: boolean,
-): { apps?: string[]; appsUltimaSemana?: string } {
-  if (!hayDatosPago) return { apps: undefined, appsUltimaSemana: undefined }
-  const apps = [...(tieneCuentaCabify ? ['Cabify'] : []), ...(pago?.didi ? ['DiDi'] : [])]
-  return { apps, appsUltimaSemana: pago?.didi ? pago?.ultimaSemana : undefined }
+  tieneCuentaDidi: boolean,
+): { apps?: string[]; appsUltimaSemana?: string; didiPorCuenta?: boolean } {
+  if (!hayDatosPago) return { apps: undefined, appsUltimaSemana: undefined, didiPorCuenta: undefined }
+  const apps = [...(tieneCuentaCabify ? ['Cabify'] : []), ...(tieneCuentaDidi || pago?.didi ? ['DiDi'] : [])]
+  return {
+    apps,
+    appsUltimaSemana: pago?.didi && !tieneCuentaDidi ? pago?.ultimaSemana : undefined,
+    didiPorCuenta: tieneCuentaDidi,
+  }
 }
 
 export async function cargarPanelConductores(
@@ -294,10 +407,12 @@ export async function cargarPanelConductores(
 ): Promise<ConductorPanelRow[]> {
   // Con "Todas" (sin sedeId) se usan solo las sedes reales, sin Pruebas
   const reales = await realesSiTodas(sedeId)
+  // Ventana de la cuenta relacionada (Cabify y DiDi): las últimas 9 semanas
+  const desdeCuentas = new Date(Date.now() - 63 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
   // Las 5 consultas son independientes entre si: se lanzan EN PARALELO para no
   // sumar la latencia de cada una (antes iban en serie). Los datos traidos y el
   // procesamiento posterior son identicos; solo cambia el "cuando" se piden.
-  const [conductores, asignacionesCond, multas, penalidades, periodos, kardexSaldos, saldosResumen, garantias, cabifyDrivers, guias, appsPago] = await Promise.all([
+  const [conductores, asignacionesCond, multas, penalidades, periodos, kardexSaldos, saldosResumen, garantias, cabifyDrivers, guias, appsPago, didiPorConductor, conCuentaDidi] = await Promise.all([
     // 1. Conductores (con estado y dni).
     fetchAll<RawConductor>((from, to) => {
       let q = supabase
@@ -404,13 +519,18 @@ export async function cargarPanelConductores(
     opciones?.appsPago
       ? cargarAppsPagoSemana(opciones.appsPago.inicio, undefined, { ultimaConocida: true }).catch(() => null)
       : Promise.resolve(null),
+    // 11b. Ingresos DiDi de la misma semana que Cabify (didi_historico). Tolerante.
+    opciones?.cabify
+      ? cargarDidiPeriodo(opciones.cabify.startDate.slice(0, 10), opciones.cabify.endDate.slice(0, 10), sedeId, reales)
+      : Promise.resolve(null),
+    // 11c. Cuenta DiDi relacionada (para la columna App). Tolerante.
+    opciones?.appsPago ? cargarCuentasDidi(desdeCuentas, sedeId, reales) : Promise.resolve(new Set<string>()),
   ])
 
   // 12. Cuenta Cabify relacionada: el conductor figura en cabify_historico (los datos de
   // Cabify que se sincronizan) en las últimas 9 semanas, la misma ventana que DiDi.
   // Algunos vienen con el DNI como hash (CABIFY_...): se traducen con cabify_dni_mapeo.
-  const desdeCabify = new Date(Date.now() - 63 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10)
-  const cuentasCabify = opciones?.appsPago ? await cargarCuentasCabify(desdeCabify) : []
+  const cuentasCabify = opciones?.appsPago ? await cargarCuentasCabify(desdeCuentas) : []
   const guiaPorConductor = new Map(guias.map(g => [g.id, g.guia]))
 
   // 13. Embajador (quién lo refirió). El nombre sale de los conductores ya cargados; los
@@ -726,10 +846,12 @@ export async function cargarPanelConductores(
       saldoMenosGarantia: saldoPendiente - garantiaPagada,
       // undefined si no se pidio Cabify; null si se pidio y no hubo cruce.
       cabify: cabifyDrivers ? (cabifyPorConductor.get(c.id) ?? null) : undefined,
+      // undefined si no se pidió (o falló); null si no tiene días de DiDi en la semana.
+      didi: didiPorConductor ? (didiPorConductor.get(c.id) ?? null) : undefined,
       // Apps: con la que pagó (misma regla que Facturación) y, además, Cabify si en el
       // período tuvo viajes o ingresos en Cabify aunque el pago no se haya cargado por la
       // app (p. ej. lo pagó en efectivo): tiene la cuenta relacionada (2026-11-18).
-      ...appsDelConductor(appsPago?.get(c.id), appsPago !== undefined && appsPago !== null, conCuentaCabify.has(c.id)),
+      ...appsDelConductor(appsPago?.get(c.id), appsPago !== undefined && appsPago !== null, conCuentaCabify.has(c.id), conCuentaDidi.has(c.id)),
       kmGeo: opciones?.cabify && !opciones.sinKmGeo ? (kmGeoPorConductor.get(c.id) ?? null) : undefined,
     }
   })
