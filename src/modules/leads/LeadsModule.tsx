@@ -9,6 +9,8 @@ import {
   convertirLeadAConductor,
   validarCamposConversion,
 } from './conversionLeadAConductor'
+import { avisarTrazaBcra, pedirExcepcionBcra } from './ingresoBcra'
+import type { ExcepcionBcra } from './ingresoBcra'
 import { inferirSedeDeLead, normalizarTexto } from '../../utils/sedeMatch'
 import { createPortal } from 'react-dom'
 import {
@@ -2313,8 +2315,13 @@ export function LeadsModule() {
     // se pide confirmacion, se avisa que se va a fusionar.
     const conductorExistente = await buscarConductorExistente(lead)
     const esFusion = !!conductorExistente
+    // Si el lead está en rojo en el BCRA, la excepción con su motivo (ingresoBcra.ts)
+    let excepcionBcra: ExcepcionBcra | null = null
 
     if (esFusion && conductorExistente) {
+      const pedido = await pedirExcepcionBcra(lead.id, conductorExistente)
+      if (!pedido.seguir) return
+      excepcionBcra = pedido.excepcion
       // Mensaje informativo no bloqueante: se muestra mientras la fusion se ejecuta
       const ce = conductorExistente
       Alerta.fire({
@@ -2359,6 +2366,9 @@ export function LeadsModule() {
       })
 
       if (!result.isConfirmed) return
+      const pedido = await pedirExcepcionBcra(lead.id, null)
+      if (!pedido.seguir) return
+      excepcionBcra = pedido.excepcion
     }
 
     setSaving(true)
@@ -2370,6 +2380,7 @@ export function LeadsModule() {
         sedeFallbackId: sedeActual?.id,
         conductorExistente,
         origen: 'leads',
+        excepcionBcra,
       })
 
       if (esFusion) Alerta.close()
@@ -2380,6 +2391,7 @@ export function LeadsModule() {
           : `El lead "${nombre}" ya era un conductor activo: se completaron sus datos.`
       showSuccess(!esFusion ? 'Convertido' : res.reactivado ? 'Reingreso' : 'Ya era conductor', msgExito)
       if (res.avisoCarpeta) showWarning('Documentos de Drive', res.avisoCarpeta)
+      if (!res.trazaBcraGuardada) avisarTrazaBcra()
       loadLeads()
     } catch (err) {
       if (esFusion) Alerta.close()
@@ -2431,6 +2443,8 @@ export function LeadsModule() {
       confirmButtonColor: '#16a34a',
     })
     if (!r.isConfirmed) return
+    const pedido = await pedirExcepcionBcra(lead.id, c)
+    if (!pedido.seguir) return
     setSaving(true)
     try {
       const res = await convertirLeadAConductor({
@@ -2440,9 +2454,11 @@ export function LeadsModule() {
         sedeFallbackId: sedeActual?.id,
         conductorExistente: c,
         origen: 'leads',
+        excepcionBcra: pedido.excepcion,
       })
       showSuccess('Conductor reactivado', `${lead.nombre_completo || 'El lead'} quedó como Reingreso`)
       if (res.avisoCarpeta) showWarning('Documentos de Drive', res.avisoCarpeta)
+      if (!res.trazaBcraGuardada) avisarTrazaBcra()
       loadLeads()
     } catch (err) {
       showError('Error', err instanceof Error ? err.message : 'No se pudo reactivar')

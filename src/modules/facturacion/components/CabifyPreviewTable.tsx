@@ -8,6 +8,9 @@ import { ArrowLeft, Loader2, Search, X, Save, RotateCcw, UserPlus, Info, Eye, Do
 import { formatCurrency } from '../../../types/facturacion.types'
 import { supabase } from '../../../lib/supabase'
 import { useSede } from '../../../contexts/SedeContext'
+import { normalizeDni } from '../../../utils/normalizeDocuments'
+import { grupoHojaCabify } from '../utils/hojaCabify'
+import type { GrupoHojaCabify } from '../utils/hojaCabify'
 import { Alerta } from '../../../components/ui/alertas'
 import { AdaptiveTooltip } from '../../../components/ui/AdaptiveTooltip'
 import { showError, showSuccess } from '../../../utils/toast'
@@ -50,7 +53,7 @@ function fechaLocal(d: Date): string {
 }
 
 // Explicación de las columnas (ícono (i) del encabezado)
-const INFO_IMPORTE_CONTRATO = 'Alquiler de la semana completa (7 días). Si la semana está en curso, se proyecta a los días que faltan. Se muestra redondeado a peso. No incluye garantía, Toshipass ni otros cargos.'
+const INFO_IMPORTE_CONTRATO = 'Alquiler de la semana hasta el domingo, desde el lunes o desde el ingreso si entró a mitad de semana. Si la semana está en curso, se suman los días que faltan; con baja o pausa queda lo cobrado. Semana completa (7 días) redondeada a peso; con menos días, con centavos. Si el saldo a favor supera los excedentes, se descuenta del contrato. No incluye garantía, Toshipass ni otros cargos.'
 const INFO_EXCEDENTES = 'Todo lo que no es alquiler: Garantía o Toshipass (nunca los dos) + Peajes + Excesos de KM + Penalidades − Tickets a favor + Saldo anterior (deuda suma, saldo a favor resta).'
 
 /** Ícono (i) con la explicación de una columna (al pasar el mouse). */
@@ -77,16 +80,13 @@ export interface CabifyPreviewRow {
   importeContrato: number
   excedentes: number
   conductorId: string
-  // Datos de Cabify
-  horasConexion: number
-  importeGenerado: number
-  importeGeneradoConBonos: number
-  generadoEfectivo: number
   // Para tracking de cambios
   id?: string // ID en facturacion_cabify si existe
   isModified?: boolean
   // Detalle del cálculo (opcional)
   detalle?: CabifyPreviewRowDetalle
+  /** Saldo a favor mayor que el contrato: va en 0 y 0 a Cabify y hay que ajustarla a mano. */
+  requiereRevision?: boolean
   // Grupo de flota prioritario (regla de ganador: descartar GRUPO CG si hay otros)
   flotaPrioritaria?: string | null
 }
@@ -98,9 +98,9 @@ interface CabifyPreviewTableProps {
   fechaInicio: string
   fechaFin: string
   periodoId?: string
-  proyectadoA?: string // Fecha hasta la cual se proyectan importes (solo Vista Previa)
   onClose: () => void
-  onExport: (filtered?: CabifyPreviewRow[]) => void
+  /** Descarga el Excel con el formato de la hoja de Cabify del grupo elegido (o A..J si no hay). */
+  onExport: (filtered: CabifyPreviewRow[], grupo: GrupoHojaCabify | null) => void
   exporting: boolean
   onSync?: (data: CabifyPreviewRow[]) => Promise<boolean>
 }
@@ -112,7 +112,6 @@ export function CabifyPreviewTable({
   fechaInicio,
   fechaFin,
   periodoId,
-  proyectadoA,
   onClose,
   onExport,
   exporting,
@@ -238,6 +237,9 @@ export function CabifyPreviewTable({
     return result
   }, [data, searchTerm, filtroGrupoFlota, grupoFlotaMap])
 
+  // Grupo con hoja de Cabify propia: el Exportar sale con el formato de esa hoja
+  const grupoHoja = grupoHojaCabify(filtroGrupoFlota)
+
   // Map O(1) para lookup de índice real en data (evita .findIndex() O(n) por cada fila en render)
   const dataIndexMap = useMemo(() => {
     const m = new Map<string, number>()
@@ -247,21 +249,17 @@ export function CabifyPreviewTable({
 
   // Totales
   const totales = useMemo(() => {
-    // Sumar montos redondeados al entero para que los totales coincidan AL PESO con
-    // las filas (que tambien se muestran redondas). Solo visual, no toca el dato.
-    return filteredData.reduce((acc, row) => {
-      const contrato = Math.round(row.importeContrato)
-      const exced = Math.round(row.excedentes)
-      return {
-        importeContrato: acc.importeContrato + contrato,
-        excedentes: acc.excedentes + exced,
-        total: acc.total + contrato + exced,
-        horasConexion: acc.horasConexion + row.horasConexion,
-        importeGenerado: acc.importeGenerado + row.importeGenerado,
-        importeGeneradoConBonos: acc.importeGeneradoConBonos + row.importeGeneradoConBonos,
-        generadoEfectivo: acc.generadoEfectivo + row.generadoEfectivo
-      }
-    }, { importeContrato: 0, excedentes: 0, total: 0, horasConexion: 0, importeGenerado: 0, importeGeneradoConBonos: 0, generadoEfectivo: 0 })
+    // Con centavos, igual que van a la hoja de Cabify (se redondea a 2 decimales al final).
+    const r2 = (n: number) => Math.round(n * 100) / 100
+    const t = filteredData.reduce((acc, row) => ({
+      importeContrato: acc.importeContrato + row.importeContrato,
+      excedentes: acc.excedentes + row.excedentes,
+    }), { importeContrato: 0, excedentes: 0 })
+    return {
+      importeContrato: r2(t.importeContrato),
+      excedentes: r2(t.excedentes),
+      total: r2(t.importeContrato + t.excedentes),
+    }
   }, [filteredData])
 
   // Iniciar edición
@@ -468,10 +466,6 @@ export function CabifyPreviewTable({
       importeContrato: formValues.importeContrato,
       excedentes: formValues.excedentes,
       conductorId: formValues.conductorId,
-      horasConexion: 0,
-      importeGenerado: 0,
-      importeGeneradoConBonos: 0,
-      generadoEfectivo: 0,
       isModified: true
     }
 
@@ -571,9 +565,9 @@ export function CabifyPreviewTable({
       )
     }
 
-    // Mostrar montos redondos (entero): el alquiler arrastra centavos del precio diario
-    // (precio_diario x 7 = 299.000,03). Solo visual, no cambia el dato editado/guardado.
-    const displayValue = isHours ? formatNumero(value, 1) : formatCurrency(Math.round(value))
+    // Con centavos, igual que en la hoja de Cabify. El contrato de la semana completa ya
+    // viene redondeado a ,00 (ver contratoCabify en utils/hojaCabify.ts).
+    const displayValue = isHours ? formatNumero(value, 1) : formatCurrency(value)
 
     return (
       <span
@@ -594,14 +588,14 @@ export function CabifyPreviewTable({
         <div style="text-align: left; font-size: 13px; line-height: 1.7; color: var(--text-primary, #333);">
           <p style="margin-bottom: 12px;">Cada fila muestra dos valores principales:</p>
           <div style="background: rgba(124,58,237,0.08); border-left: 3px solid #7C3AED; padding: 10px 14px; border-radius: 4px; margin-bottom: 12px;">
-            <strong>Importe Contrato</strong> = Alquiler proyectado a semana completa (7 días). Si la semana está en curso, se escala proporcionalmente el valor actual.
+            <strong>Importe Contrato</strong> = Alquiler de la semana hasta el domingo. Si la semana está en curso, se suman los días que faltan hasta el domingo. Si el conductor entró a mitad de semana, se cuenta desde su ingreso; si está de baja o en pausa, no se proyecta (queda lo cobrado).
           </div>
           <div style="background: rgba(124,58,237,0.08); border-left: 3px solid #7C3AED; padding: 10px 14px; border-radius: 4px; margin-bottom: 12px;">
             <strong>Excedentes</strong> = Garantía o Toshipass + Peajes + Excesos KM + Penalidades − Tickets a favor + Saldo anterior.
           </div>
           <p style="margin-bottom: 8px; font-size: 12px; color: #666;">Detalle de componentes:</p>
           <ul style="font-size: 12px; color: #555; padding-left: 18px; margin: 0;">
-            <li><strong>Alquiler</strong>: precio diario × 7 días (proyectado a semana completa)</li>
+            <li><strong>Alquiler</strong>: precio diario × días desde el ingreso (o el lunes) hasta el domingo; con baja o pausa, solo los días cobrados</li>
             <li><strong>Garantía</strong>: cuota semanal fija ($50.000)</li>
             <li><strong>Toshipass</strong>: tarifa nueva, se cobra en lugar de la garantía (nunca los dos)</li>
             <li><strong>Peajes</strong>: telepeajes de la semana anterior</li>
@@ -611,7 +605,7 @@ export function CabifyPreviewTable({
             <li><strong>Saldo anterior</strong>: saldo pendiente de semanas previas</li>
           </ul>
           <p style="margin-top: 12px; font-size: 11px; color: #888;">
-            Hacé click en el ícono <Eye size={14} className="ico-inline" /> de cada fila para ver el desglose individual.
+            Hacé click en el ícono del ojo de cada fila para ver el desglose individual.
           </p>
         </div>
       `,
@@ -696,7 +690,7 @@ export function CabifyPreviewTable({
       title: row.conductor,
       html: `
         <div style="text-align: left; font-size: 13px; line-height: 1.6; color: var(--text-primary, #333);">
-          <div style="font-size: 11px; color: #888; margin-bottom: 10px;">${row.dni} · ${row.patente || 'Sin patente'} · ${row.email || 'Sin email'}</div>
+          <div style="font-size: 11px; color: #888; margin-bottom: 10px;">${normalizeDni(row.dni)} ·${row.patente || 'Sin patente'} · ${row.email || 'Sin email'}</div>
 
           <div style="background: rgba(124,58,237,0.06); border-radius: 6px; padding: 12px; margin-bottom: 12px;">
             <div style="font-weight: 700; font-size: 12px; text-transform: uppercase; color: #7C3AED; margin-bottom: 8px;">Días trabajados: ${d.diasTrabajados}</div>
@@ -766,20 +760,6 @@ export function CabifyPreviewTable({
             </div>
             <span className="fact-preview-subtitle">
               Semana {semana}/{anio} - {fechaInicio} al {fechaFin}
-              {proyectadoA && (
-                <span style={{
-                  marginLeft: '10px',
-                  padding: '2px 8px',
-                  borderRadius: 'var(--radius-xs)',
-                  background: 'rgba(245, 158, 11, 0.15)',
-                  color: 'var(--color-warning, #f59e0b)',
-                  fontSize: '11px',
-                  fontWeight: 600,
-                  border: '1px solid rgba(245, 158, 11, 0.3)',
-                }}>
-                  Proyectado a {proyectadoA}
-                </span>
-              )}
             </span>
           </div>
           {/* Stats inline */}
@@ -789,86 +769,6 @@ export function CabifyPreviewTable({
             <span className="fact-stat-inline"><strong>{formatCurrency(totales.excedentes)}</strong> excedentes</span>
             <span className="fact-stat-inline total"><strong>{formatCurrency(totales.total)}</strong> total</span>
 
-            {/* Filtro Grupo de Flota - chip inline igual a los demás stats */}
-            <div ref={grupoDropdownRef} style={{ position: 'relative', display: 'inline-flex' }}>
-              <button
-                onClick={() => setGrupoDropdownOpen(o => !o)}
-                className="fact-stat-inline"
-                style={{
-                  display: 'inline-flex', alignItems: 'center', gap: '6px',
-                  cursor: 'pointer', border: filtroGrupoFlota ? '1px solid #2563eb' : '1px solid var(--border-primary)',
-                  background: filtroGrupoFlota ? 'rgba(37,99,235,0.08)' : 'transparent',
-                  color: filtroGrupoFlota ? '#1e40af' : 'inherit',
-                }}
-                title="Filtrar por grupo de flota"
-              >
-                <strong>{filtroGrupoFlota || 'Todos'}</strong>
-                <span style={{ opacity: 0.6, fontSize: '9px' }}>▾</span>
-              </button>
-              {grupoDropdownOpen && (
-                <div style={{
-                  position: 'absolute', top: 'calc(100% + 6px)', right: 0,
-                  background: 'var(--bg-primary)', border: '1px solid var(--border-primary)',
-                  borderRadius: 'var(--radius-md)', boxShadow: '0 8px 24px rgba(0,0,0,0.15)',
-                  zIndex: 'var(--z-dropdown)', width: '240px', maxHeight: '300px',
-                  display: 'flex', flexDirection: 'column', overflow: 'hidden'
-                }}>
-                  <div style={{ padding: '8px', borderBottom: '1px solid var(--border-primary)' }}>
-                    <input
-                      type="text" autoFocus placeholder="Buscar grupo..."
-                      value={grupoBusqueda}
-                      onChange={(e) => setGrupoBusqueda(e.target.value)}
-                      style={{
-                        width: '100%', padding: '5px 8px',
-                        border: '1px solid var(--border-primary)', borderRadius: 'var(--radius-xs)',
-                        background: 'var(--bg-secondary)', color: 'var(--text-primary)',
-                        fontSize: '12px', outline: 'none'
-                      }}
-                    />
-                  </div>
-                  <div style={{ overflowY: 'auto', flex: 1 }}>
-                    <div
-                      onClick={() => { setFiltroGrupoFlota(null); setGrupoDropdownOpen(false); setGrupoBusqueda('') }}
-                      style={{
-                        padding: '7px 12px', cursor: 'pointer', fontSize: '12px',
-                        background: !filtroGrupoFlota ? 'var(--bg-tertiary)' : 'transparent',
-                        borderLeft: !filtroGrupoFlota ? '3px solid #2563eb' : '3px solid transparent',
-                        color: 'var(--text-primary)', fontWeight: 600
-                      }}
-                      onMouseEnter={(e) => { if (filtroGrupoFlota) e.currentTarget.style.background = 'var(--bg-secondary)' }}
-                      onMouseLeave={(e) => { if (filtroGrupoFlota) e.currentTarget.style.background = 'transparent' }}
-                    >
-                      Todos los grupos
-                    </div>
-                    {gruposFiltrados.length === 0 ? (
-                      <div style={{ padding: '12px', fontSize: '12px', color: 'var(--text-tertiary)', textAlign: 'center' }}>
-                        Sin resultados
-                      </div>
-                    ) : (
-                      gruposFiltrados.map(g => {
-                        const seleccionado = g === filtroGrupoFlota
-                        return (
-                          <div
-                            key={g}
-                            onClick={() => { setFiltroGrupoFlota(g); setGrupoDropdownOpen(false); setGrupoBusqueda('') }}
-                            style={{
-                              padding: '7px 12px', cursor: 'pointer', fontSize: '12px',
-                              background: seleccionado ? 'var(--bg-tertiary)' : 'transparent',
-                              borderLeft: seleccionado ? '3px solid #2563eb' : '3px solid transparent',
-                              color: 'var(--text-primary)'
-                            }}
-                            onMouseEnter={(e) => { if (!seleccionado) e.currentTarget.style.background = 'var(--bg-secondary)' }}
-                            onMouseLeave={(e) => { if (!seleccionado) e.currentTarget.style.background = 'transparent' }}
-                          >
-                            {g}
-                          </div>
-                        )
-                      })
-                    )}
-                  </div>
-                </div>
-              )}
-            </div>
           </div>
         </div>
         <div className="fact-preview-header-right">
@@ -932,13 +832,93 @@ export function CabifyPreviewTable({
         </div>
         <button
           className="fact-preview-btn primary"
-          onClick={() => onExport(filteredData)}
+          onClick={() => onExport(filteredData, grupoHoja)}
           disabled={exporting}
           style={{ backgroundColor: '#7C3AED', whiteSpace: 'nowrap' }}
         >
           {exporting ? <Loader2 size={14} className="spinning" /> : <Download size={14} />}
           {exporting ? 'Exportando...' : 'Exportar'}
         </button>
+        {/* Filtro Grupo de Flota - junto a Exportar, fuera de la cabecera para que no se corte */}
+        <div ref={grupoDropdownRef} style={{ position: 'relative', display: 'inline-flex' }}>
+          <button
+            onClick={() => setGrupoDropdownOpen(o => !o)}
+            className="fact-stat-inline"
+            style={{
+              display: 'inline-flex', alignItems: 'center', gap: '6px',
+              cursor: 'pointer', border: filtroGrupoFlota ? '1px solid #2563eb' : '1px solid var(--border-primary)',
+              background: filtroGrupoFlota ? 'rgba(37,99,235,0.08)' : 'transparent',
+              color: filtroGrupoFlota ? '#1e40af' : 'inherit',
+            }}
+            title="Filtrar por grupo de flota"
+          >
+            <strong>{filtroGrupoFlota || 'Todos'}</strong>
+            <span style={{ opacity: 0.6, fontSize: '9px' }}>▾</span>
+          </button>
+          {grupoDropdownOpen && (
+            <div style={{
+              position: 'absolute', top: 'calc(100% + 6px)', left: 0,
+              background: 'var(--bg-primary)', border: '1px solid var(--border-primary)',
+              borderRadius: 'var(--radius-md)', boxShadow: '0 8px 24px rgba(0,0,0,0.15)',
+              zIndex: 'var(--z-dropdown)', width: '240px', maxHeight: '300px',
+              display: 'flex', flexDirection: 'column', overflow: 'hidden'
+            }}>
+              <div style={{ padding: '8px', borderBottom: '1px solid var(--border-primary)' }}>
+                <input
+                  type="text" autoFocus placeholder="Buscar grupo..."
+                  value={grupoBusqueda}
+                  onChange={(e) => setGrupoBusqueda(e.target.value)}
+                  style={{
+                    width: '100%', padding: '5px 8px',
+                    border: '1px solid var(--border-primary)', borderRadius: 'var(--radius-xs)',
+                    background: 'var(--bg-secondary)', color: 'var(--text-primary)',
+                    fontSize: '12px', outline: 'none'
+                  }}
+                />
+              </div>
+              <div style={{ overflowY: 'auto', flex: 1 }}>
+                <div
+                  onClick={() => { setFiltroGrupoFlota(null); setGrupoDropdownOpen(false); setGrupoBusqueda('') }}
+                  style={{
+                    padding: '7px 12px', cursor: 'pointer', fontSize: '12px',
+                    background: !filtroGrupoFlota ? 'var(--bg-tertiary)' : 'transparent',
+                    borderLeft: !filtroGrupoFlota ? '3px solid #2563eb' : '3px solid transparent',
+                    color: 'var(--text-primary)', fontWeight: 600
+                  }}
+                  onMouseEnter={(e) => { if (filtroGrupoFlota) e.currentTarget.style.background = 'var(--bg-secondary)' }}
+                  onMouseLeave={(e) => { if (filtroGrupoFlota) e.currentTarget.style.background = 'transparent' }}
+                >
+                  Todos los grupos
+                </div>
+                {gruposFiltrados.length === 0 ? (
+                  <div style={{ padding: '12px', fontSize: '12px', color: 'var(--text-tertiary)', textAlign: 'center' }}>
+                    Sin resultados
+                  </div>
+                ) : (
+                  gruposFiltrados.map(g => {
+                    const seleccionado = g === filtroGrupoFlota
+                    return (
+                      <div
+                        key={g}
+                        onClick={() => { setFiltroGrupoFlota(g); setGrupoDropdownOpen(false); setGrupoBusqueda('') }}
+                        style={{
+                          padding: '7px 12px', cursor: 'pointer', fontSize: '12px',
+                          background: seleccionado ? 'var(--bg-tertiary)' : 'transparent',
+                          borderLeft: seleccionado ? '3px solid #2563eb' : '3px solid transparent',
+                          color: 'var(--text-primary)'
+                        }}
+                        onMouseEnter={(e) => { if (!seleccionado) e.currentTarget.style.background = 'var(--bg-secondary)' }}
+                        onMouseLeave={(e) => { if (!seleccionado) e.currentTarget.style.background = 'transparent' }}
+                      >
+                        {g}
+                      </div>
+                    )
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
         <span className="fact-preview-count" style={{ marginLeft: 'auto' }}>
           {filteredData.length} de {data.length} conductores
           {hasChanges && <span className="changes-indicator"> • Cambios sin guardar</span>}
@@ -950,22 +930,18 @@ export function CabifyPreviewTable({
         <table className="fact-preview-table cabify-table">
           <thead>
             <tr>
-              <th className="col-center col-detalle"></th>
-              <th>Año</th>
-              <th>Semana Fact.</th>
-              <th>Fecha Inicial</th>
-              <th>Fecha Final</th>
-              <th>Conductor</th>
+              <th className="col-center col-detalle fija fija-1"></th>
+              <th className="fija fija-2">Año</th>
+              <th className="fija fija-3">Semana Fact.</th>
+              <th className="fija fija-4">Fecha Inicial</th>
+              <th className="fija fija-5">Fecha Final</th>
+              <th className="fija fija-6">Conductor</th>
               <th>Email</th>
               <th>Patente</th>
               <th>DNI</th>
               <th className="col-money">Importe Contrato{'\u00A0'}<InfoColumna text={INFO_IMPORTE_CONTRATO} /></th>
               <th className="col-money">EXCEDENTES{'\u00A0'}<InfoColumna text={INFO_EXCEDENTES} /></th>
-              <th>#DO</th>
-              <th className="cabify-col-th">Horas Conexión<span className="cabify-tag">Cabify</span></th>
-              <th className="col-money cabify-col-th">Importe Generado<span className="cabify-tag">Cabify</span></th>
-              <th className="col-money cabify-col-th">Generado (con bonos)<span className="cabify-tag">Cabify</span></th>
-              <th className="col-money cabify-col-th">Generado Efectivo<span className="cabify-tag">Cabify</span></th>
+              <th className="col-relleno" aria-hidden="true"></th>
             </tr>
           </thead>
           <tbody>
@@ -973,8 +949,12 @@ export function CabifyPreviewTable({
               // O(1) lookup del índice real en data
               const realIdx = dataIndexMap.get(row.conductorId) ?? -1
               return (
-                <tr key={row.conductorId || idx} className={row.isModified ? 'row-modified' : ''}>
-                  <td className="col-center col-detalle">
+                <tr
+                  key={row.conductorId || idx}
+                  className={`${row.isModified ? 'row-modified' : ''} ${row.requiereRevision ? 'row-revision' : ''}`}
+                  title={row.requiereRevision ? 'Requiere revisión: el saldo a favor supera el contrato. Va en $0 a Cabify; ajustala a mano en la hoja.' : undefined}
+                >
+                  <td className="col-center col-detalle fija fija-1">
                     {row.detalle && (
                       <button
                         className="cabify-eye-btn"
@@ -985,53 +965,63 @@ export function CabifyPreviewTable({
                       </button>
                     )}
                   </td>
-                  <td className="col-center">{row.anio}</td>
-                  <td className="col-center">{row.semana}</td>
-                  <td className="col-center">{formatFecha(fechaLocal(row.fechaInicial))}</td>
-                  <td className="col-center">{formatFecha(fechaLocal(row.fechaFinal))}</td>
-                  <td className="col-nombre">{row.conductor}</td>
+                  <td className="col-center fija fija-2">{row.anio}</td>
+                  <td className="col-center fija fija-3">{row.semana}</td>
+                  <td className="col-center fija fija-4">{formatFecha(fechaLocal(row.fechaInicial))}</td>
+                  <td className="col-center fija fija-5">{formatFecha(fechaLocal(row.fechaFinal))}</td>
+                  <td className="col-nombre fija fija-6" title={row.conductor}>{row.conductor}</td>
                   <td className="col-email">{row.email || '-'}</td>
                   <td className="col-center">{renderEditableTextCell(row, realIdx, 'patente', row.patente)}</td>
-                  <td className="col-center">{row.dni || '-'}</td>
+                  <td className="col-center">{normalizeDni(row.dni) || '-'}</td>
                   <td className="col-money">{renderEditableCell(row, realIdx, 'importeContrato', row.importeContrato)}</td>
                   <td className="col-money">{renderEditableCell(row, realIdx, 'excedentes', row.excedentes)}</td>
-                  <td className="col-center">-</td>
-                  <td className="col-center cabify-col">-</td>
-                  <td className="col-money cabify-col">-</td>
-                  <td className="col-money cabify-col">-</td>
-                  <td className="col-money cabify-col">-</td>
+                  <td className="col-relleno" aria-hidden="true"></td>
                 </tr>
               )
             })}
           </tbody>
           <tfoot>
             <tr className="totals-row">
-              <td colSpan={9} className="col-right"><strong>TOTALES:</strong></td>
+              <td colSpan={6} className="fija fija-totales"></td>
+              <td colSpan={3} className="col-right"><strong>TOTALES:</strong></td>
               <td className="col-money"><strong>{formatCurrency(totales.importeContrato)}</strong></td>
               <td className="col-money"><strong>{formatCurrency(totales.excedentes)}</strong></td>
-              <td></td>
-              <td className="col-center cabify-col">-</td>
-              <td className="col-money cabify-col">-</td>
-              <td className="col-money cabify-col">-</td>
-              <td className="col-money cabify-col">-</td>
+              <td className="col-relleno" aria-hidden="true"></td>
             </tr>
           </tfoot>
         </table>
       </div>
 
       <style>{`
+        .cabify-table tr.row-revision td { background: rgba(220, 38, 38, 0.08); }
+        .cabify-table .col-relleno { width: 100%; padding: 0 !important; }
+        /* Columnas fijas hasta Conductor: quedan a la vista al desplazar a la derecha. */
+        .cabify-table th.fija, .cabify-table td.fija { position: sticky; box-sizing: border-box; background: var(--bg-primary); z-index: 2; }
+        .cabify-table thead th.fija { background: var(--bg-secondary); z-index: 3; }
+        .cabify-table .fija-1 { left: 0; width: 32px; min-width: 32px; max-width: 32px; }
+        .cabify-table .fija-2 { left: 32px; width: 52px; min-width: 52px; max-width: 52px; }
+        .cabify-table .fija-3 { left: 84px; width: 88px; min-width: 88px; max-width: 88px; }
+        .cabify-table .fija-4 { left: 172px; width: 92px; min-width: 92px; max-width: 92px; }
+        .cabify-table .fija-5 { left: 264px; width: 92px; min-width: 92px; max-width: 92px; }
+        .cabify-table .fija-6 { left: 356px; width: 250px; min-width: 250px; max-width: 250px; box-shadow: 4px 0 6px -4px rgba(0, 0, 0, 0.18); }
+        .cabify-table td.fija-totales { left: 0; width: 606px; min-width: 606px; background: var(--bg-secondary); z-index: 3; box-shadow: 4px 0 6px -4px rgba(0, 0, 0, 0.18); }
+        .cabify-table tr:hover td.fija { background: var(--bg-secondary); }
+        .cabify-table tr.row-modified td.fija { background: #f3eefe; }
+        .cabify-table tr.row-revision td.fija { background: #fdecec; }
+        [data-theme="dark"] .cabify-table tr.row-modified td.fija { background: #2a2140; }
+        [data-theme="dark"] .cabify-table tr.row-revision td.fija { background: #3a1f1f; }
         .fact-preview-container { background: var(--bg-primary); border-radius: 8px; padding: 16px; }
         .fact-preview-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--border-color); flex-wrap: wrap; gap: 12px; }
-        .fact-preview-header-left { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
-        .fact-preview-stats-inline { display: flex; align-items: center; gap: 8px; margin-left: 12px; padding-left: 12px; border-left: 1px solid var(--border-color); flex-wrap: wrap; }
+        .fact-preview-header-left { display: flex; align-items: center; gap: 12px; flex-wrap: nowrap; min-width: 0; }
+        .fact-preview-stats-inline { display: flex; align-items: center; gap: 6px; margin-left: 4px; padding-left: 12px; border-left: 1px solid var(--border-color); flex-wrap: nowrap; }
         .fact-stat-inline { display: flex; align-items: center; gap: 3px; padding: 4px 8px; background: var(--bg-secondary); border-radius: 4px; font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
         .fact-stat-inline strong { color: var(--text-primary); }
         .fact-stat-inline.total { background: var(--badge-blue-bg); }
         .fact-stat-inline.total strong { color: var(--badge-blue-text); }
         .fact-preview-back-btn { display: flex; align-items: center; gap: 4px; padding: 6px 10px; background: var(--bg-secondary); border: 1px solid var(--border-color); border-radius: 6px; color: var(--text-primary); font-size: 12px; cursor: pointer; }
         .fact-preview-back-btn:hover { background: var(--bg-tertiary); }
-        .fact-preview-title h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--text-primary); }
-        .fact-preview-subtitle { font-size: 11px; color: var(--text-secondary); }
+        .fact-preview-title h2 { margin: 0; font-size: 16px; font-weight: 600; color: var(--text-primary); white-space: nowrap; }
+        .fact-preview-subtitle { font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
         .fact-preview-header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
         .fact-preview-badge { display: flex; align-items: center; gap: 4px; padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 600; }
         .fact-preview-badge.open { background: rgba(124, 58, 237, 0.15); color: #7C3AED; }
@@ -1054,12 +1044,8 @@ export function CabifyPreviewTable({
         .fact-preview-table-wrapper::-webkit-scrollbar-thumb:hover { background: #9ca3af; }
         [data-theme="dark"] .fact-preview-table-wrapper { scrollbar-color: #404040 transparent; }
         [data-theme="dark"] .fact-preview-table-wrapper::-webkit-scrollbar-thumb { background: #404040; }
-        .fact-preview-table.cabify-table { width: 100%; min-width: 1800px; border-collapse: collapse; font-size: 12px; }
+        .fact-preview-table.cabify-table { width: 100%; border-collapse: collapse; font-size: 12px; }
         .fact-preview-table.cabify-table th { padding: 10px 8px; text-align: left; background: var(--bg-secondary); border-bottom: 2px solid var(--border-color); font-weight: 600; color: var(--text-secondary); text-transform: uppercase; font-size: 10px; white-space: nowrap; position: sticky; top: 0; z-index: 1; }
-        .cabify-col-th { background: rgba(124, 58, 237, 0.08) !important; border-left: 2px solid rgba(124, 58, 237, 0.25) !important; }
-        .cabify-tag { display: block; font-size: 8px; font-weight: 700; color: #7C3AED; letter-spacing: 0.5px; margin-top: 2px; text-transform: uppercase; }
-        .cabify-col { background: rgba(124, 58, 237, 0.04); }
-        .cabify-col:first-of-type, td.cabify-col:first-of-type { border-left: 2px solid rgba(124, 58, 237, 0.25); }
         .fact-preview-table.cabify-table td { padding: 8px; border-bottom: 1px solid var(--border-color); color: var(--text-primary); white-space: nowrap; }
         .fact-preview-table.cabify-table tr:hover { background: var(--bg-secondary); }
         .fact-preview-table.cabify-table tr.row-modified { background: rgba(124, 58, 237, 0.08); }
@@ -1092,9 +1078,6 @@ export function CabifyPreviewTable({
         .cabify-eye-btn:hover { background: rgba(124, 58, 237, 0.15); color: #7C3AED; }
         
         /* Dark Mode */
-        [data-theme="dark"] .cabify-col-th { background: rgba(124, 58, 237, 0.15) !important; border-left-color: rgba(124, 58, 237, 0.4) !important; }
-        [data-theme="dark"] .cabify-col { background: rgba(124, 58, 237, 0.08); }
-        [data-theme="dark"] .cabify-tag { color: #a78bfa; }
         [data-theme="dark"] .fact-preview-badge.open { background: rgba(124, 58, 237, 0.2); color: #a78bfa; }
         [data-theme="dark"] .fact-preview-edit-hint { background: rgba(124, 58, 237, 0.15); border-color: rgba(124, 58, 237, 0.4); color: #a78bfa; }
         [data-theme="dark"] .fact-preview-table-wrapper::-webkit-scrollbar-track { background: var(--bg-tertiary); }

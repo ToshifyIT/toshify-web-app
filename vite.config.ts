@@ -99,6 +99,36 @@ function cabifyDevApi(): Plugin {
 }
 
 /**
+ * Monta /api/cabify-hoja (escribe la semana en la hoja de Google de Cabify) dentro del
+ * dev server. En producción la sirve server.js.
+ */
+function cabifyHojaDevApi(): Plugin {
+  return {
+    name: 'toshify-cabify-hoja-dev-api',
+    apply: 'serve',
+    async configureServer(server) {
+      try {
+        const rutaModulo = path.resolve(server.config.root, 'server-cabify-hoja.js')
+        const { mtimeMs } = await stat(rutaModulo)
+        const modulo = `${pathToFileURL(rutaModulo).href}?v=${mtimeMs}`
+        const { cabifyHojaRouter } = await import(/* @vite-ignore */ modulo)
+        server.middlewares.use('/api/cabify-hoja', cabifyHojaRouter)
+        server.watcher.add(rutaModulo)
+        server.watcher.on('change', (archivo) => {
+          if (path.resolve(archivo) !== rutaModulo) return
+          void server.restart()
+        })
+      } catch (err) {
+        server.config.logger.warn(
+          '  [cabify-hoja] No se pudo montar /api/cabify-hoja: ' +
+            (err instanceof Error ? err.message : String(err)),
+        )
+      }
+    },
+  }
+}
+
+/**
  * Monta la API de la integración 2Chat (/api/2chat) dentro del dev server de
  * Vite, igual que insightsDirectivoDevApi. En producción la sirve server.js.
  */
@@ -190,7 +220,7 @@ function alegraDevApi(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), insightsDirectivoDevApi(), twoChatDevApi(), cresiumDevApi(), alegraDevApi(), adminIntegracionesDevApi(), cabifyDevApi()],
+  plugins: [react(), insightsDirectivoDevApi(), twoChatDevApi(), cresiumDevApi(), alegraDevApi(), adminIntegracionesDevApi(), cabifyDevApi(), cabifyHojaDevApi()],
   esbuild: {
     drop: ['console', 'debugger'],
   },

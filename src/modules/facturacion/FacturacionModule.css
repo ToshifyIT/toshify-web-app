@@ -2213,18 +2213,6 @@
   color: #fff;
 }
 
-/* Discrepancias: va primero (a la izquierda) y con borde, sin relleno */
-.fact-module .fact-semana-actions .fact-btn--discrepancias {
-  order: -1;
-  border-color: var(--color-warning);
-  background: transparent;
-  color: var(--badge-yellow-text, #b45309);
-}
-
-.fact-module .fact-semana-actions .fact-btn--discrepancias:hover:not(:disabled) {
-  background: var(--badge-yellow-bg, rgba(245, 158, 11, 0.1));
-}
-
 /* Estado del período: etiqueta al lado de la semana, no franja */
 .fact-module .fact-periodo-estado {
   display: inline-flex;
