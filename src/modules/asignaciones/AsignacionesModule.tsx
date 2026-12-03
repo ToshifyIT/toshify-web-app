@@ -1,6 +1,6 @@
 // src/modules/asignaciones/AsignacionesModule.tsx
 import { useState, useEffect, useMemo } from 'react'
-import { Eye, Trash2, CheckCircle, XCircle, FileText, Calendar, UserPlus, UserCheck, Ban, Plus, ArrowLeftRight, FolderOpen, ClipboardCheck, Car, History, X, Edit2, Shield } from 'lucide-react'
+import { Eye, Trash2, CheckCircle, XCircle, FileText, Calendar, UserPlus, UserCheck, Ban, ArrowLeftRight, FolderOpen, ClipboardCheck, Car, History, X, Edit2, Shield } from 'lucide-react'
 import { type ColumnDef } from '@tanstack/react-table'
 import { DataTable } from '../../components/ui/DataTable/DataTable'
 import { LoadingOverlay, Spinner } from '../../components/ui/LoadingOverlay'
@@ -11,7 +11,6 @@ import { usePermissions } from '../../contexts/PermissionsContext'
 import { useAuth } from '../../contexts/AuthContext'
 import { useSede } from '../../contexts/SedeContext'
 import { useVehiculosRC, etiquetaCobertura, esResponsabilidadCivil } from '../../hooks/useVehiculosRC'
-import { AssignmentWizard } from '../../components/AssignmentWizard'
 // KanbanBoard y ProgramacionWizard movidos a /onboarding/programacion-v2
 import { Alerta } from '../../components/ui/alertas'
 import { ComparacionSemana, useFotoSemanaAnterior } from '../../components/ui/ComparacionSemana'
@@ -463,8 +462,9 @@ export function AsignacionesModule() {
   const vehiculosRC = useVehiculosRC()
   const canEdit = canEditInMenu('asignaciones')
 
-  // "Nueva Asignación" y "Eliminar" son solo para admin. Eliminar además se limita a
-  // asignaciones programadas (A1); antes alcanzaba con el permiso de ELIMINAR del rol.
+  // "Eliminar" es solo para admin y se limita a asignaciones programadas (A1); antes
+  // alcanzaba con el permiso de ELIMINAR del rol. Las asignaciones se crean solo desde
+  // Programación (ya no hay "Nueva Asignación" manual).
   const isAdmin = esAdmin()
 
   const [asignaciones, setAsignaciones] = useState<Asignacion[]>([])
@@ -495,7 +495,6 @@ export function AsignacionesModule() {
       .catch(err => console.error('Error cargando la app de los conductores:', err))
     return () => { activo = false }
   }, [])
-  const [showWizard, setShowWizard] = useState(false)
   const [showConfirmModal, setShowConfirmModal] = useState(false)
   const [showCancelModal, setShowCancelModal] = useState(false)
   // Recupero de vehículo: modal abierto (confirmar / reprogramar / cancelar / detalle)
@@ -4390,28 +4389,7 @@ export function AsignacionesModule() {
         pageSize={100}
         pageSizeOptions={[10, 20, 50, 100]}
         externalFilters={externalFilters}
-        headerAction={isAdmin ? (
-          <button
-            className="btn-primary"
-            onClick={() => setShowWizard(true)}
-            title="Crear asignación manual (solo para regularización)"
-          >
-            <Plus size={16} />
-            Nueva Asignación
-          </button>
-        ) : undefined}
       />
-
-      {/* Wizard Modal */}
-      {showWizard && (
-        <AssignmentWizard
-          onClose={() => setShowWizard(false)}
-          onSuccess={() => {
-            loadAsignaciones()
-            setShowWizard(false)
-          }}
-        />
-      )}
 
       {/* Modal de Confirmación */}
       {showConfirmModal && selectedAsignacion && (

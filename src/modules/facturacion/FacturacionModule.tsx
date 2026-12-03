@@ -1,4 +1,4 @@
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useRef } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import {
   FileText,
@@ -64,11 +64,28 @@ export function FacturacionModule() {
   const tabFromUrl = searchParams.get('tab') as TabType | null
   const activeTab: TabType = tabFromUrl && VALID_TABS.includes(tabFromUrl) ? tabFromUrl : 'reporte'
 
+  // La semana (?semana=&anio=) es solo del Reporte: al ir a otra pestaña sale de la URL y
+  // se guarda acá, y al volver al Reporte se repone para seguir en la misma semana.
+  const semanaReporteRef = useRef<{ semana: string; anio: string } | null>(null)
+
   const setActiveTab = (tab: TabType) => {
     setSearchParams(prev => {
       const next = new URLSearchParams(prev)
-      if (tab === 'reporte') next.delete('tab')  // tab por defecto = sin query param
-      else next.set('tab', tab)
+      if (tab === 'reporte') {
+        next.delete('tab')  // tab por defecto = sin query param
+        const guardada = semanaReporteRef.current
+        if (guardada && !next.get('semana')) {
+          next.set('semana', guardada.semana)
+          next.set('anio', guardada.anio)
+        }
+      } else {
+        next.set('tab', tab)
+        const semana = next.get('semana')
+        const anio = next.get('anio')
+        if (semana && anio) semanaReporteRef.current = { semana, anio }
+        next.delete('semana')
+        next.delete('anio')
+      }
       return next
     }, { replace: true })
   }

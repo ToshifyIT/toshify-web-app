@@ -17,6 +17,8 @@ import { insightsDirectivoRouter } from './server-insights-directivo.js'
 // Integración 2Chat: contactos para llamadas + historial de llamadas (clave solo en el servidor)
 import { twoChatRouter } from './server-2chat.js'
 import { cabifyRouter, obtenerTokenCabifyParaCompany, requireUsuario } from './server-cabify.js'
+// Facturación Cabify: escribe la semana en la hoja de Google de Cabify de cada grupo (cuenta de servicio)
+import { cabifyHojaRouter, iniciarReintentosCabifyHoja } from './server-cabify-hoja.js'
 // Integración Cresium -> Alegra: movimientos bancarios y carga en Alegra (claves solo en el servidor)
 import { cresiumRouter, iniciarSyncAutomaticoCresium } from './server-cresium.js'
 // Integraciones > Alegra: Excel de ARCA (comprobantes recibidos) -> Alegra (token solo en el servidor)
@@ -60,6 +62,10 @@ app.use('/api/insights-directivo', insightsDirectivoRouter)
 app.use('/api/2chat', twoChatRouter)
 // Token de Cabify pedido desde el servidor (las credenciales no van al navegador)
 app.use('/api/cabify', cabifyRouter)
+// Hoja de Google de Cabify por grupo (Preview Cabify > Enviar a hoja Cabify)
+app.use('/api/cabify-hoja', cabifyHojaRouter)
+// Envíos a la hoja de Cabify que quedaron pendientes o cortados: se retoman cada 5 minutos
+iniciarReintentosCabifyHoja()
 
 // Rutas /api/cresium (Integraciones > Cresium, archivo aparte)
 app.use('/api/cresium', cresiumRouter)

@@ -5,7 +5,7 @@ import { useColumnasParejas } from '../../../hooks/useColumnasParejas'
 import { supabase } from '../../../lib/supabase'
 import { Alerta } from '../../../components/ui/alertas'
 import { formatNombreCompleto } from '../../../utils/conductorUtils'
-import { showError, showSuccess } from '../../../utils/toast'
+import { showError, showSuccess, showWarning } from '../../../utils/toast'
 import { tieneGncEnFecha, type GncHistorialEntry } from '../../../utils/gncHistorial'
 import { evaluarCierre, timestampCierre, descuentoCierre, CIERRE_DEFAULTS, type ParamsCierre } from '../utils/cierreAsignacion'
 import { construirSaldosAnteriores } from '../utils/saldoAnterior'
@@ -36,7 +36,6 @@ import {
   Download,
   FileText,
   Loader2,
-  RefreshCw,
   // FileSpreadsheet,
   AlertCircle,
   AlertTriangle,
@@ -73,11 +72,11 @@ import {
   minutosDesde,
   nuevoLockToken,
 } from '../utils/periodoLock'
-import { recalcGarantiasForPeriodo } from '../../../services/garantiasService'
+import { recalcGarantiasForConductors, recalcGarantiasForPeriodo } from '../../../services/garantiasService'
 import { format, startOfWeek, endOfWeek, addWeeks, subWeeks, parseISO, startOfDay, differenceInCalendarDays, getISOWeek, getISOWeekYear } from 'date-fns'
 import { es } from 'date-fns/locale'
+import { useSearchParams } from 'react-router-dom'
 import { RITPreviewTable, type RITPreviewRow } from '../components/RITPreviewTable'
-import { DiscrepancyReportModal } from '../../../components/ui/DiscrepancyReportModal'
 import { DiscrepancyBadge } from '../../../components/ui/DiscrepancyBadge'
 import logoToshifyUrl from '../../../assets/logo-toshify.png'
 import { PatenteBadge } from '../../../components/ui/PatenteBadge'
@@ -107,11 +106,21 @@ _logoPreload.onload = () => {
 }
 import { FacturacionPreviewTable, type FacturacionPreviewRow, type ConceptoPendiente, type ConceptoNomina } from '../components/FacturacionPreviewTable'
 import { CabifyPreviewTable, type CabifyPreviewRow } from '../components/CabifyPreviewTable'
+import {
+  ajustarNegativoCabify,
+  armarEnvioSemanaCabify,
+  contratoCabify,
+  descargarExcelHojaCabify,
+  enviarSemanaHojaCabify,
+  estadoHojaCabify,
+  montosCabifySemanaCerrada,
+} from '../utils/hojaCabify'
+import type { EstadoHojaCabify, GrupoHojaCabify } from '../utils/hojaCabify'
 import { EmptyState } from '../../../components/ui/EstadosVista'
 import { Spinner } from '../../../components/ui/LoadingOverlay'
 
 import { hoyART } from '../../../utils/fechaArgentina'
-import { semanaISO, semanasDelAnio } from '../../../utils/semanaISO'
+import { rangoSemanaISOFechas, semanaISO, semanasDelAnio } from '../../../utils/semanaISO'
 import { cargarAppsPagoSemana, type AppsPago } from '../../../services/appsPagoService'
 import { quitarDiasPromocion } from '../../../utils/conceptoLabels'
 import { clasePagoConductor, diaMesPago } from '../../../utils/textoPagoConductor'
@@ -785,6 +794,317 @@ function contarCoberturaToshipass(src: Array<Parameters<typeof coberturaToshipas
   }
 }
 
+/**
+ * Líneas del Preview Facturación (formato SiFactura) de una semana: una por línea de detalle
+ * de cada conductor, en el orden de `facts`. La usan el preview y el Exportar de varias semanas.
+ */
+function armarFilasSiFactura({
+  facts,
+  detalles,
+  fechaFin,
+  emailMap,
+  monotributoMap,
+  ivaConceptoMap,
+  conductoresConSaldosPendientes,
+}: {
+  facts: FacturacionConductor[]
+  detalles: any[]
+  fechaFin: string
+  emailMap: Map<string, any>
+  monotributoMap: Map<string, boolean>
+  ivaConceptoMap: Map<string, number>
+  conductoresConSaldosPendientes: Set<string>
+}): FacturacionPreviewRow[] {
+  // Fechas del período
+  const fechaEmision = parseISO(fechaFin)
+  const fechaVencimiento = addWeeks(parseISO(fechaFin), 1)
+
+  // Función para crear fila SiFactura (para preview)
+  const crearFilaPreview = (
+    numero: number,
+    fact: FacturacionConductor,
+    total: number,
+    codigoProducto: string,
+    descripcionAdicional: string,
+    facturacionId?: string,
+    detalleId?: string
+  ): FacturacionPreviewRow => {
+    // Redondear total a 2 decimales para evitar errores de punto flotante
+    total = Math.round(total * 100) / 100
+
+    // Tipo de factura: A solo con monotributo y CUIT completo (ver utils/tipoFactura)
+    const tieneCuit = esFacturaA(fact.conductor_cuit, monotributoMap.get(normalizeDni(fact.conductor_dni)))
+    const tipoFactura = tieneCuit ? 'FACTURA_A' : 'FACTURA_B'
+    const condicionIva = tieneCuit ? 'RESPONSABLE_INSCRIPTO' : 'CONSUMIDOR_FINAL'
+    const email = emailMap.get(normalizeDni(fact.conductor_dni)) || ''
+
+    // NUMERO CUIL = DNI, NUMERO DNI = CUIT
+    const numeroCuil = fact.conductor_dni || ''
+    const numeroDni = fact.conductor_cuit || ''
+
+    // Determinar IVA según concepto (desde tabla conceptos_nomina)
+    const ivaPctConcepto = ivaConceptoMap.get(codigoProducto) || 0
+    const tieneIva = ivaPctConcepto > 0
+
+    let netoGravado = 0
+    let ivaAmount = 0
+    let exento = 0
+    let ivaPorcentaje = 'IVA_EXENTO'
+
+    if (tieneIva) {
+      netoGravado = Math.round((total / (1 + ivaPctConcepto / 100)) * 100) / 100
+      ivaAmount = Math.round((total - netoGravado) * 100) / 100
+      ivaPorcentaje = `IVA_${ivaPctConcepto}`
+    } else {
+      exento = total
+    }
+
+    // Validaciones
+    let tieneError = false
+    let errorMsg = ''
+    if (!numeroCuil && !numeroDni) {
+      tieneError = true
+      errorMsg = 'Sin DNI ni CUIT'
+    }
+
+    return {
+      numero,
+      fechaEmision,
+      fechaVencimiento,
+      puntoVenta: 5,
+      tipoFactura,
+      tipoDocumento: tieneCuit ? 'CUIT' : 'DNI',
+      numeroCuil,
+      numeroDni,
+      total,
+      cobrado: 0,
+      condicionIva,
+      condicionVenta: 'CTA_CTE',
+      razonSocial: fact.conductor_nombre,
+      domicilio: '',
+      codigoProducto,
+      descripcionAdicional,
+      email,
+      nota: '',
+      moneda: 'PES',
+      tipoCambio: 1,
+      netoGravado,
+      ivaAmount,
+      exento,
+      totalRepetido: total,
+      ivaPorcentaje,
+      generarAsiento: 'SI',
+      cuentaDebito: 4500007,
+      cuentaCredito: 0,
+      referencia: 'ND',
+      check: '',
+      conductorId: fact.conductor_id,
+      tieneError,
+      errorMsg,
+      facturacionId,
+      detalleId,
+      tieneSaldosPendientes: conductoresConSaldosPendientes.has(fact.conductor_id),
+      grupoFlota: fact.grupo_flota || null
+    }
+  }
+
+  // Generar filas para preview
+  const filasPreview: FacturacionPreviewRow[] = []
+  let numeroFactura = 1
+
+  // Agrupar detalles por facturacion_id — O(n) en vez de O(n×m) en el loop
+  const detallesPorFacturacion = new Map<string, any[]>()
+  ;(detalles as any[]).forEach((d: any) => {
+    const id = d.facturacion_conductores?.id
+    if (!id) return
+    const arr = detallesPorFacturacion.get(id) || []
+    arr.push(d)
+    detallesPorFacturacion.set(id, arr)
+  })
+
+  // Procesar cada facturación
+  for (const fact of facts) {
+    const detallesConductor = detallesPorFacturacion.get(fact.id) || []
+
+    if (detallesConductor.length > 0) {
+      for (const det of detallesConductor) {
+        if (det.total <= 0) continue
+
+        // Promociones: en SiFactura van como descuento (P004, el producto que conoce el
+        // sistema de facturación) con el código de la promoción en la descripción.
+        // El pago diario de la licencia B1 no va: es un pago del conductor, no un descuento.
+        if (det.referencia_tipo === REFERENCIA_PROMOCION) {
+          if (esPagoPromocionB1(det.descripcion)) continue
+          const filaPromo = crearFilaPreview(
+            numeroFactura++,
+            fact,
+            det.total,
+            'P004',
+            textoLineaPromocion(det.concepto_codigo, det.concepto_descripcion || ''),
+            fact.id,
+            det.id
+          )
+          // El 10% del alquiler se proyecta junto con el alquiler (Proyectado ON)
+          if (leerCalculoPromocion(det.descripcion)?.tipo === 'alquiler') filaPromo.promoAlquiler = true
+          filasPreview.push(filaPromo)
+          continue
+        }
+
+        let descripcionAdicional = ''
+        if (det.concepto_codigo === 'P001') {
+          descripcionAdicional = 'Alquiler Turno Diurno'
+        } else if (det.concepto_codigo === 'P002') {
+          descripcionAdicional = 'Alquiler a Cargo'
+        } else if (det.concepto_codigo === 'P013') {
+          descripcionAdicional = 'Alquiler Turno Nocturno'
+        } else if (det.concepto_codigo === 'P014') {
+          descripcionAdicional = 'Alquiler Turno Diurno Sin GNC'
+        } else if (det.concepto_codigo === 'P015') {
+          descripcionAdicional = 'Alquiler Turno Nocturno Sin GNC'
+        } else if (det.concepto_codigo === 'P016') {
+          descripcionAdicional = 'Alquiler a Cargo Sin GNC'
+        } else if (det.concepto_codigo === 'P003') {
+          descripcionAdicional = `Cuota de Garantía ${(fact.cuota_garantia_numero || '1').toString().split(' de ')[0]}`
+        } else if (det.concepto_codigo === 'P005') {
+          descripcionAdicional = 'Peajes'
+        } else if (det.concepto_codigo === 'P006') {
+          descripcionAdicional = det.concepto_descripcion || 'Exceso de Kilometraje'
+        } else if (det.concepto_codigo === 'P007') {
+          descripcionAdicional = det.concepto_descripcion || 'Penalidades'
+        } else if (det.concepto_codigo === 'P004') {
+          descripcionAdicional = det.concepto_descripcion || 'Descuento a Favor'
+        } else if (det.concepto_descripcion) {
+          descripcionAdicional = det.concepto_descripcion
+        }
+
+        filasPreview.push(crearFilaPreview(
+          numeroFactura++,
+          fact,
+          det.total,
+          det.concepto_codigo,
+          descripcionAdicional,
+          fact.id,
+          det.id
+        ))
+      }
+    } else {
+      // Sin detalles, crear filas basadas en subtotales (sin IDs de detalle)
+      if (fact.subtotal_alquiler > 0) {
+        const tieneGncFallback = fact.tiene_gnc !== false
+        const codigoAlquiler = fact.tipo_alquiler === 'CARGO'
+          ? (tieneGncFallback ? 'P002' : 'P016')
+          : (tieneGncFallback ? 'P001' : 'P014')
+        const descAlquiler = fact.tipo_alquiler === 'CARGO'
+          ? (tieneGncFallback ? 'Alquiler a Cargo' : 'Alquiler a Cargo Sin GNC')
+          : (tieneGncFallback ? 'Alquiler Turno Diurno' : 'Alquiler Turno Diurno Sin GNC')
+        filasPreview.push(crearFilaPreview(
+          numeroFactura++,
+          fact,
+          fact.subtotal_alquiler,
+          codigoAlquiler,
+          descAlquiler,
+          fact.id
+        ))
+      }
+
+      if (fact.subtotal_garantia > 0) {
+        filasPreview.push(crearFilaPreview(
+          numeroFactura++,
+          fact,
+          fact.subtotal_garantia,
+          'P003',
+          `Cuota de Garantía ${(fact.cuota_garantia_numero || '1').toString().split(' de ')[0]}`,
+          fact.id
+        ))
+      }
+    }
+  }
+
+  return filasPreview
+}
+
+/**
+ * Líneas del Preview Facturación de otra semana ya generada (guardada en la base), para el
+ * Exportar de varias semanas. null si esa semana no tiene facturación en la sede.
+ */
+async function cargarFilasSiFacturaDeSemana(
+  semana: number,
+  anio: number,
+  sedeId: string | null,
+  ivaConceptoMap: Map<string, number>,
+): Promise<FacturacionPreviewRow[] | null> {
+  let qPeriodo = (supabase.from('periodos_facturacion') as any)
+    .select('id, fecha_fin')
+    .eq('semana', semana)
+    .eq('anio', anio)
+  if (sedeId) qPeriodo = qPeriodo.eq('sede_id', sedeId)
+  const { data: periodos, error: errPeriodo } = await qPeriodo.limit(1)
+  if (errPeriodo) throw errPeriodo
+  const per = (periodos || [])[0] as { id: string; fecha_fin: string } | undefined
+  if (!per) return null
+
+  const { data: factsData, error: errFacts } = await (supabase.from('facturacion_conductores') as any)
+    .select('*')
+    .eq('periodo_id', per.id)
+  if (errFacts) throw errFacts
+  const facts = ((factsData || []) as FacturacionConductor[])
+    .sort((a, b) => (a.conductor_nombre || '').localeCompare(b.conductor_nombre || ''))
+  if (facts.length === 0) return null
+
+  // Grupo de flota por la patente (para el filtro de grupo del preview)
+  const patentes = [...new Set(facts.map(f => f.vehiculo_patente).filter(Boolean))]
+  if (patentes.length > 0) {
+    const { data: vehiculos } = await (supabase.from('vehiculos') as any)
+      .select('patente, grupo_flota')
+      .in('patente', patentes)
+    const grupoPorPatente = new Map(((vehiculos || []) as Array<{ patente: string; grupo_flota: string | null }>)
+      .map(v => [v.patente, v.grupo_flota]))
+    for (const f of facts) {
+      if (f.vehiculo_patente && grupoPorPatente.has(f.vehiculo_patente)) {
+        f.grupo_flota = grupoPorPatente.get(f.vehiculo_patente) || null
+      }
+    }
+  }
+
+  // Líneas de detalle de la semana (de a 1000)
+  const detalles: any[] = []
+  for (let desde = 0; ; desde += 1000) {
+    const { data, error } = await supabase
+      .from('facturacion_detalle')
+      .select(`
+        *,
+        facturacion_conductores!inner(
+          id, conductor_id, conductor_nombre, conductor_dni, conductor_cuit,
+          vehiculo_patente, tipo_alquiler, periodo_id, turnos_cobrados
+        )
+      `)
+      .eq('facturacion_conductores.periodo_id', per.id)
+      .order('id')
+      .range(desde, desde + 999)
+    if (error) throw error
+    detalles.push(...(data || []))
+    if (!data || data.length < 1000) break
+  }
+
+  // Email y monotributo de los conductores de la sede
+  const dnis = [...new Set(facts.map(f => f.conductor_dni).filter(Boolean))]
+  let qConductores = supabase.from('conductores').select('numero_dni, email, monotributo').in('numero_dni', dnis)
+  if (sedeId) qConductores = qConductores.eq('sede_id', sedeId)
+  const { data: conductoresData } = await qConductores
+  const emailMap = new Map((conductoresData || []).map((c: any) => [normalizeDni(c.numero_dni), c.email]))
+  const monotributoMap = new Map((conductoresData || []).map((c: any) => [normalizeDni(c.numero_dni), c.monotributo === true]))
+
+  return armarFilasSiFactura({
+    facts,
+    detalles,
+    fechaFin: per.fecha_fin,
+    emailMap,
+    monotributoMap,
+    ivaConceptoMap,
+    conductoresConSaldosPendientes: new Set(),
+  })
+}
+
 export function ReporteFacturacionTab() {
   const { profile } = useAuth()
   const { isAdmin } = usePermissions()
@@ -822,14 +1142,20 @@ export function ReporteFacturacionTab() {
   const [loadingVistaPrevia, setLoadingVistaPrevia] = useState(false)
   const [buscarConductor, setBuscarConductor] = useState('')
 
-  // Estado de semana seleccionada
+  // Estado de semana seleccionada. Va en la URL (?semana=49&anio=2026) para que al
+  // recargar o compartir el enlace se vea la misma semana.
+  const [searchParams, setSearchParams] = useSearchParams()
   const [semanaActual, setSemanaActual] = useState(() => {
     const hoy = new Date()
+    const semanaUrl = Number(searchParams.get('semana'))
+    const anioUrl = Number(searchParams.get('anio'))
+    if (Number.isInteger(semanaUrl) && Number.isInteger(anioUrl) && anioUrl >= 2020 &&
+        semanaUrl >= 1 && semanaUrl <= semanasDelAnio(anioUrl)) {
+      const desdeUrl = getSemanaArgentina(rangoSemanaISOFechas(semanaUrl, anioUrl).inicio)
+      if (desdeUrl.inicio <= hoy) return desdeUrl // una semana futura no se puede ver
+    }
     return getSemanaArgentina(hoy)
   })
-
-  // Modal de discrepancias de formato
-  const [showDiscrepancyModal, setShowDiscrepancyModal] = useState(false)
 
   // Filtros rápidos de alertas (toggle)
   const [filtroAlerta, setFiltroAlerta] = useState<'ingreso' | 'sin_gnc' | 'toshipass_cubrio' | 'toshipass_no_cubrio' | null>(null)
@@ -2012,9 +2338,12 @@ export function ReporteFacturacionTab() {
     }
   }
 
-  async function cargarFacturacion() {
-    setLoading(true)
-    setPagosSinVincular([])
+  async function cargarFacturacion(opciones: { silencioso?: boolean } = {}) {
+    // silencioso: recarga sin spinner (actualización automática por conductor)
+    if (!opciones.silencioso) {
+      setLoading(true)
+      setPagosSinVincular([])
+    }
     try {
       const semana = getISOWeek(semanaActual.inicio)
       const anio = getISOWeekYear(semanaActual.inicio)
@@ -3106,11 +3435,13 @@ export function ReporteFacturacionTab() {
     sedeDelPeriodo: string | null | undefined
     simular: boolean
     latido: (actual: number, total: number) => void
+    // Solo estos conductores (por DNI): actualización automática de una fila, sin tocar al resto
+    soloDnis?: Set<string>
   }): Promise<
     | { sinConductores: true }
     | { sinConductores: false; pendientesGuardar: PendienteGuardar[]; totalCargosGlobal: number; totalDescuentosGlobal: number }
   > {
-    const { periodoId, fechaInicio, fechaFin, semanaNum, anioNum, sedeDelPeriodo, simular, latido } = ctx
+    const { periodoId, fechaInicio, fechaFin, semanaNum, anioNum, sedeDelPeriodo, simular, latido, soloDnis } = ctx
     // 3. Cargar conductores desde asignaciones que se solapan con la semana + penalidades pendientes
     const conductoresControl: { numero_dni: string; estado: string; patente: string; modalidad: string; valor_alquiler: number | null; tiene_gnc: boolean; tiene_telepase: boolean }[] = []
     const dnisAgregadosRecalc = new Set<string>()
@@ -3219,6 +3550,12 @@ export function ReporteFacturacionTab() {
             tiene_telepase: false,
           })
       }
+    }
+
+    if (soloDnis) {
+      const elegidos = conductoresControl.filter(c => soloDnis.has(c.numero_dni))
+      conductoresControl.length = 0
+      conductoresControl.push(...elegidos)
     }
 
     if (!conductoresControl || conductoresControl.length === 0) {
@@ -3992,7 +4329,7 @@ export function ReporteFacturacionTab() {
     // 6. Procesar cada conductor - CREAR facturacion_conductores + facturacion_detalle
     let totalCargosGlobal = 0
     let totalDescuentosGlobal = 0
-    if (!simular) setRecalculandoProgreso({ actual: 0, total: conductoresProcesados.length, nombre: '' })
+    if (!simular && !soloDnis) setRecalculandoProgreso({ actual: 0, total: conductoresProcesados.length, nombre: '' })
     // Lo calculado de cada conductor; se guarda todo junto en el paso 6b
     const pendientesGuardar: PendienteGuardar[] = []
 
@@ -4462,6 +4799,214 @@ export function ReporteFacturacionTab() {
 
     return { sinConductores: false as const, pendientesGuardar, totalCargosGlobal, totalDescuentosGlobal }
   }
+
+  // ═══════════════════════════════════════════════════════════════════
+  // ACTUALIZACIÓN AUTOMÁTICA POR CONDUCTOR (semana abierta)
+  // ═══════════════════════════════════════════════════════════════════
+  // Cuando a un conductor le entra algo después de su último cálculo (pago, Cresium,
+  // movimiento de saldo, penalidad, ticket, cuota, exceso de km, cambio de asignación),
+  // se recalcula solo su fila con el mismo cálculo de "Recalcular", sin avisos.
+  // "Recalcular" sigue siendo el general. Las semanas cerradas no se tocan.
+  const autoActualizandoRef = useRef(false)
+  // Falta instalar la función en la base: no se vuelve a intentar en esta sesión
+  const autoSinFuncionRef = useRef(false)
+  // conductor_id -> último cambio ya procesado (para no repetir el mismo cambio)
+  const cambiosProcesadosRef = useRef(new Map<string, string>())
+
+  async function detectarConductoresConCambios(per: PeriodoFacturacion) {
+    const { data: facts, error } = await (supabase.from('facturacion_conductores') as any)
+      .select('conductor_id, conductor_dni, created_at')
+      .eq('periodo_id', per.id)
+    if (error) throw error
+    const filas = ((facts || []) as Array<{ conductor_id: string | null; conductor_dni: string | null; created_at: string }>)
+      .filter(f => f.conductor_id)
+    if (filas.length === 0) return []
+
+    const calculadoEn = new Map(filas.map(f => [f.conductor_id as string, f.created_at]))
+    const dniPorId = new Map(filas.map(f => [f.conductor_id as string, f.conductor_dni || '']))
+    const desde = filas.reduce((m, f) => (f.created_at < m ? f.created_at : m), filas[0].created_at)
+    const ids = [...calculadoEn.keys()]
+
+    // conductor_id -> fecha del último cambio
+    const ultimo = new Map<string, string>()
+    const anotar = (id: string | null | undefined, fecha: string | null | undefined) => {
+      if (!id || !fecha) return
+      const previo = ultimo.get(id)
+      if (!previo || fecha > previo) ultimo.set(id, fecha)
+    }
+
+    const fuentes: Array<{ tabla: string; fecha: 'created_at' | 'updated_at'; filtro?: (q: any) => any }> = [
+      { tabla: 'control_saldos', fecha: 'created_at', filtro: q => q.neq('tipo_movimiento', 'regularizado') },
+      { tabla: 'pagos_conductores', fecha: 'created_at' },
+      { tabla: 'tickets_favor', fecha: 'updated_at' },
+      { tabla: 'cobros_fraccionados', fecha: 'updated_at' },
+      { tabla: 'excesos_kilometraje', fecha: 'created_at' },
+      { tabla: 'asignaciones_conductores', fecha: 'updated_at' },
+    ]
+    const consultas: Promise<void>[] = []
+    for (const fuente of fuentes) {
+      for (let i = 0; i < ids.length; i += 200) {
+        const lote = ids.slice(i, i + 200)
+        consultas.push((async () => {
+          let q = (supabase.from(fuente.tabla) as any)
+            .select(`conductor_id, ${fuente.fecha}`)
+            .in('conductor_id', lote)
+            .gt(fuente.fecha, desde)
+          if (fuente.filtro) q = fuente.filtro(q)
+          const { data, error: err } = await q
+          if (err) throw err
+          for (const r of (data || []) as any[]) anotar(r.conductor_id, r[fuente.fecha])
+        })())
+      }
+    }
+
+    // Penalidades de la semana (también de conductores que todavía no tienen fila)
+    consultas.push((async () => {
+      const { data, error: err } = await (supabase.from('penalidades') as any)
+        .select('conductor_id, updated_at, conductores(numero_dni)')
+        .eq('semana_aplicacion', per.semana)
+        .eq('anio_aplicacion', per.anio)
+        .gt('updated_at', desde)
+      if (err) throw err
+      for (const r of (data || []) as any[]) {
+        anotar(r.conductor_id, r.updated_at)
+        if (r.conductor_id && !dniPorId.has(r.conductor_id) && r.conductores?.numero_dni) {
+          dniPorId.set(r.conductor_id, r.conductores.numero_dni)
+        }
+      }
+    })())
+
+    // Asignaciones nuevas o cambiadas en la semana (conductores que todavía no tienen fila)
+    consultas.push((async () => {
+      let q = (supabase.from('asignaciones_conductores') as any)
+        .select('conductor_id, updated_at, conductores!inner(numero_dni, sede_id)')
+        .gt('updated_at', desde)
+        .lte('fecha_inicio', `${per.fecha_fin}T23:59:59`)
+        .or(`fecha_fin.is.null,fecha_fin.gte.${per.fecha_inicio}`)
+      const sede = per.sede_id || sedeActualId
+      if (sede) q = q.eq('conductores.sede_id', sede)
+      const { data, error: err } = await q
+      if (err) throw err
+      for (const r of (data || []) as any[]) {
+        anotar(r.conductor_id, r.updated_at)
+        if (r.conductor_id && !dniPorId.has(r.conductor_id) && r.conductores?.numero_dni) {
+          dniPorId.set(r.conductor_id, r.conductores.numero_dni)
+        }
+      }
+    })())
+
+    await Promise.all(consultas)
+
+    const cambios: Array<{ conductorId: string; dni: string; ultimo: string }> = []
+    for (const [conductorId, fecha] of ultimo) {
+      const dni = dniPorId.get(conductorId)
+      if (!dni) continue
+      const calculado = calculadoEn.get(conductorId)
+      if (calculado && fecha <= calculado) continue
+      const procesado = cambiosProcesadosRef.current.get(conductorId)
+      if (procesado && fecha <= procesado) continue
+      cambios.push({ conductorId, dni, ultimo: fecha })
+    }
+    return cambios
+  }
+
+  async function actualizarConductoresConCambios() {
+    const per = periodo
+    if (!per || per.estado !== 'abierto' || modoVistaPrevia) return
+    if (loading || recalculando || cerrando || lockVigente(per)) return
+    if (autoActualizandoRef.current || autoSinFuncionRef.current) return
+    autoActualizandoRef.current = true
+    try {
+      const cambios = await detectarConductoresConCambios(per)
+      if (cambios.length === 0) return
+
+      const calculadoDesde = new Date().toISOString()
+      const calculo = await calcularFacturacionSemana({
+        periodoId: per.id,
+        fechaInicio: per.fecha_inicio,
+        fechaFin: per.fecha_fin,
+        semanaNum: per.semana,
+        anioNum: per.anio,
+        sedeDelPeriodo: per.sede_id || sedeActualId,
+        simular: false,
+        latido: () => {},
+        soloDnis: new Set(cambios.map(c => c.dni)),
+      })
+      const pendientes = calculo.sinConductores ? [] : calculo.pendientesGuardar
+
+      // Cada conductor conserva el id de su facturación (los vínculos siguen apuntando a ella)
+      const conductorIds = [...new Set([
+        ...cambios.map(c => c.conductorId),
+        ...pendientes.map(pg => pg.fila.conductor_id),
+      ])]
+      const { data: actuales, error: errActuales } = await (supabase.from('facturacion_conductores') as any)
+        .select('id, conductor_id')
+        .eq('periodo_id', per.id)
+        .in('conductor_id', conductorIds)
+      if (errActuales) throw errActuales
+      const idPorConductor = new Map(((actuales || []) as Array<{ id: string; conductor_id: string }>)
+        .map(f => [f.conductor_id, f.id]))
+      const facturaciones = pendientes.map(pg => ({
+        ...pg.fila,
+        id: idPorConductor.get(pg.fila.conductor_id) || crypto.randomUUID(),
+      }))
+      const detalles = pendientes.flatMap((pg, idx) =>
+        pg.detalles.map(d => ({ ...d, facturacion_id: facturaciones[idx].id }))
+      )
+
+      const { data: resultado, error } = await (supabase.rpc as any)('reemplazar_facturacion_conductores', {
+        p_periodo_id: per.id,
+        p_conductor_ids: conductorIds,
+        p_calculado_desde: calculadoDesde,
+        p_facturaciones: facturaciones,
+        p_detalles: detalles,
+        p_ticket_ids: pendientes.flatMap(pg => pg.ticketIds),
+        p_exceso_ids: pendientes.flatMap(pg => pg.excesoIds),
+        p_cobro_ids: pendientes.flatMap(pg => pg.cobroIds),
+      })
+      if (error) {
+        if (error.code === 'PGRST202' || String(error.message || '').includes('reemplazar_facturacion_conductores')) {
+          autoSinFuncionRef.current = true
+          console.warn('[Facturación] Falta instalar sql/recalculo_facturacion_conductor.sql: no hay actualización automática por conductor')
+          return
+        }
+        throw error
+      }
+
+      for (const c of cambios) cambiosProcesadosRef.current.set(c.conductorId, c.ultimo)
+
+      const actualizados = ((resultado as { actualizados?: string[] } | null)?.actualizados) || []
+      if (actualizados.length > 0) {
+        await syncKardexForPeriodo(per.id)
+        await recalcGarantiasForConductors(actualizados)
+        await cargarFacturacion({ silencioso: true })
+      }
+    } catch (errorCapturado) {
+      console.error('[Facturación] No se pudo actualizar automáticamente a los conductores con cambios:', errorCapturado)
+    } finally {
+      autoActualizandoRef.current = false
+    }
+  }
+
+  // Revisa al abrir la semana, cada minuto y al volver a la pestaña
+  const actualizarConCambiosRef = useRef<() => void>(() => {})
+  useEffect(() => {
+    actualizarConCambiosRef.current = () => { void actualizarConductoresConCambios() }
+  })
+  useEffect(() => {
+    if (!periodo?.id || periodo.estado !== 'abierto' || modoVistaPrevia || loading) return
+    const revisar = () => {
+      if (document.visibilityState === 'visible') actualizarConCambiosRef.current()
+    }
+    const primera = setTimeout(revisar, 1000)
+    const intervalo = setInterval(revisar, 60_000)
+    window.addEventListener('focus', revisar)
+    return () => {
+      clearTimeout(primera)
+      clearInterval(intervalo)
+      window.removeEventListener('focus', revisar)
+    }
+  }, [periodo?.id, periodo?.estado, modoVistaPrevia, loading])
 
   async function recalcularPeriodoAbierto(skipConfirm = false) {
     if (!periodo || (periodo.estado !== 'abierto' && periodo.estado !== 'procesando')) {
@@ -5057,6 +5602,164 @@ export function ReporteFacturacionTab() {
   }
 
   // Cerrar período - copia conductores a la semana siguiente
+  /* ---------------- Envío de la semana a la hoja de Cabify (al cerrar) ---------------- */
+  // Al cerrar, las filas de Cabify de cada grupo se mandan al servidor (server-cabify-hoja.js),
+  // que las escribe en la hoja de Google del grupo aunque se cierre esta pestaña. Si algo
+  // falla, queda un aviso "Hoja Cabify" junto a Prev. Cabify: al tocarlo se ve el detalle y
+  // se puede volver a realizar el envío (no duplica: lo que ya quedó cargado no se reescribe).
+  const periodoVisibleRef = useRef<string | null>(null)
+  periodoVisibleRef.current = periodo?.id ?? null
+  const avisoHojaCabifyMostradoRef = useRef<string | null>(null)
+  type ProblemaHojaCabify = { grupo: string; detalle: string }
+  const [hojaCabifyAviso, setHojaCabifyAviso] = useState<{
+    periodoId: string
+    enviando: boolean
+    problemas: ProblemaHojaCabify[]
+  } | null>(null)
+
+  /** Arma las filas de Cabify de la semana cerrada (facturación en pantalla) y las manda al servidor. */
+  async function enviarSemanaAHojaCabify(per: PeriodoFacturacion): Promise<{ ok: boolean; motivo?: string; desactivado?: boolean; revision: string[] }> {
+    const facturas = facturaciones.filter(f => f.periodo_id === per.id)
+    if (facturas.length === 0) {
+      return { ok: false, motivo: 'No se encontró la facturación de la semana en pantalla. Recargá la página y reintentá.', revision: [] }
+    }
+    const dnis = [...new Set(facturas.map(f => f.conductor_dni).filter(Boolean))]
+    const sedeEmails = per.sede_id || sedeActualId
+    let qEmails = supabase.from('conductores').select('numero_dni, email').in('numero_dni', dnis)
+    if (sedeEmails) qEmails = qEmails.eq('sede_id', sedeEmails)
+    const { data: emailsData, error: errEmails } = await qEmails
+    if (errEmails) return { ok: false, motivo: `No se pudieron leer los emails de los conductores: ${errEmails.message}`, revision: [] }
+    const emailPorDni = new Map<string, string>(
+      ((emailsData || []) as Array<{ numero_dni: string; email: string | null }>)
+        .map(c => [normalizeDni(c.numero_dni), c.email || '']),
+    )
+    const { grupos, revision } = armarEnvioSemanaCabify(facturas, emailPorDni)
+    const r = await enviarSemanaHojaCabify({
+      periodoId: per.id,
+      anio: per.anio,
+      semana: per.semana,
+      fechaInicio: per.fecha_inicio,
+      fechaFin: per.fecha_fin,
+      solicitante: profile?.full_name || undefined,
+      grupos,
+      revision,
+    })
+    return { ...r, revision: [...(revision.CG || []), ...(revision['44D'] || [])] }
+  }
+
+  /** Deja el aviso junto a Prev. Cabify y lo anuncia con un toast (una vez por semana abierta). */
+  function marcarProblemaHojaCabify(per: PeriodoFacturacion, problemas: ProblemaHojaCabify[]) {
+    setHojaCabifyAviso({ periodoId: per.id, enviando: false, problemas })
+    if (avisoHojaCabifyMostradoRef.current === per.id) return
+    avisoHojaCabifyMostradoRef.current = per.id
+    showWarning(
+      `Hoja de Cabify: semana ${per.semana}/${per.anio} sin cargar`,
+      'Tocá "Hoja Cabify" junto a Prev. Cabify para ver el detalle y volver a realizar el envío.',
+    )
+  }
+
+  /** Manda la semana y sigue el envío; actualiza el aviso junto a Prev. Cabify. */
+  async function realizarEnvioHojaCabify(per: PeriodoFacturacion, opciones: { manual: boolean }) {
+    setHojaCabifyAviso({ periodoId: per.id, enviando: true, problemas: [] })
+    const envio = await enviarSemanaAHojaCabify(per)
+    if (!envio.ok) {
+      if (opciones.manual) avisoHojaCabifyMostradoRef.current = null
+      marcarProblemaHojaCabify(per, [{ grupo: 'Envío', detalle: envio.motivo || 'No se pudo enviar' }])
+      return
+    }
+    // El servidor todavía no tiene las hojas configuradas: no hay envío ni aviso
+    if (envio.desactivado) {
+      setHojaCabifyAviso(null)
+      return
+    }
+    if (envio.revision.length > 0) {
+      showWarning(
+        'Hoja de Cabify: filas a revisar',
+        `Van en $0 porque el saldo a favor supera el contrato: ${envio.revision.join(', ')}. Ajustalas a mano en la hoja.`,
+      )
+    }
+    await vigilarEnvioHojaCabify(per, opciones)
+  }
+
+  /** Detalle del problema (se abre desde el aviso "Hoja Cabify") con el botón para reintentar. */
+  async function verProblemaHojaCabify(per: PeriodoFacturacion, problemas: ProblemaHojaCabify[]) {
+    const esc = (t: string) => t.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`)
+    const resultado = await Alerta.fire({
+      icon: 'warning',
+      title: `Hoja de Cabify · Semana ${per.semana}/${per.anio}`,
+      html: `<div style="text-align:left;font-size:13px;line-height:1.5">
+        <ul style="margin:0 0 8px 18px;padding:0">${problemas.map(p => `<li style="margin-bottom:6px"><strong>${esc(p.grupo)}:</strong> ${esc(p.detalle)}</li>`).join('')}</ul>
+        <p style="margin:0;color:#6B7280;font-size:12px">Al volver a realizar el envío solo se carga lo que falta: lo que ya quedó en la hoja no se duplica.</p>
+      </div>`,
+      showCancelButton: true,
+      confirmButtonText: 'Volver a realizar envío Cabify',
+      cancelButtonText: 'Cerrar',
+      confirmButtonColor: '#7C3AED',
+    })
+    if (!resultado.isConfirmed) return
+    await realizarEnvioHojaCabify(per, { manual: true })
+  }
+
+  /** Problemas del envío según el estado del servidor (vacío si está bien o en curso). */
+  function problemasHojaCabify(estado: EstadoHojaCabify): Array<{ grupo: string; detalle: string }> {
+    return (estado.grupos || []).flatMap((g) => {
+      if (g.estado === 'error') return [{ grupo: g.nombre, detalle: g.error || 'Falló el envío.' }]
+      if (g.estado === 'sin_envio' && estado.reclamar) {
+        return [{ grupo: g.nombre, detalle: 'No se envió al cerrar la semana (puede que se haya cortado la conexión).' }]
+      }
+      return []
+    })
+  }
+
+  /** Sigue el envío mientras esta semana esté en pantalla; deja el aviso si falla. */
+  async function vigilarEnvioHojaCabify(per: PeriodoFacturacion, opciones: { manual: boolean }) {
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 6000))
+      if (periodoVisibleRef.current !== per.id) return
+      const estado = await estadoHojaCabify(per.id)
+      if (!estado.ok || !estado.grupos) continue
+      if (estado.grupos.some(g => g.estado === 'pendiente' || g.estado === 'enviando')) continue
+      const lista = problemasHojaCabify(estado)
+      if (lista.length > 0) {
+        if (opciones.manual) avisoHojaCabifyMostradoRef.current = null
+        marcarProblemaHojaCabify(per, lista)
+      } else {
+        setHojaCabifyAviso(null)
+        if (opciones.manual) showSuccess('Hoja de Cabify cargada', `Semana ${per.semana}/${per.anio} enviada a las hojas de los grupos.`)
+      }
+      return
+    }
+    // Sigue en curso: el servidor lo termina solo; el aviso se actualiza al volver a abrir la semana.
+    setHojaCabifyAviso(prev => (prev?.periodoId === per.id && prev.enviando ? null : prev))
+  }
+
+  // Al abrir una semana cerrada: si el envío a la hoja de Cabify falló (o no llegó a salir),
+  // queda el aviso "Hoja Cabify" junto a Prev. Cabify.
+  useEffect(() => {
+    const per = periodo
+    if (!per || (per.estado || '').toLowerCase() !== 'cerrado' || modoVistaPrevia) {
+      setHojaCabifyAviso(null)
+      return
+    }
+    if (!facturaciones.some(f => f.periodo_id === per.id)) return
+    if (hojaCabifyAviso?.periodoId === per.id) return
+    setHojaCabifyAviso(null)
+    let cancelado = false
+    void (async () => {
+      const estado = await estadoHojaCabify(per.id)
+      if (cancelado || !estado.ok) return
+      if (estado.grupos?.some(g => g.estado === 'pendiente' || g.estado === 'enviando')) {
+        setHojaCabifyAviso({ periodoId: per.id, enviando: true, problemas: [] })
+        void vigilarEnvioHojaCabify(per, { manual: false })
+        return
+      }
+      const lista = problemasHojaCabify(estado)
+      if (lista.length > 0) marcarProblemaHojaCabify(per, lista)
+    })()
+    return () => { cancelado = true }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [periodo?.id, periodo?.estado, facturaciones, modoVistaPrevia])
+
   async function cerrarPeriodo() {
     if (!periodo || periodo.estado !== 'abierto') {
       showError('Error', 'Solo se puede cerrar un período abierto')
@@ -5153,6 +5856,11 @@ export function ReporteFacturacionTab() {
       }
 
       showSuccess('Período Cerrado', deuda.pasados > 0 ? `${deuda.pasados} conductor(es) sin pago: su deuda pasó al saldo` : undefined)
+
+      // Semana cerrada: se manda a la hoja de Cabify de cada grupo. Desde que el servidor la
+      // recibe, la termina él aunque se cierre esta pestaña. Solo se avisa si algo falla.
+      const periodoCerrado: PeriodoFacturacion = { ...periodo, estado: 'cerrado' }
+      void realizarEnvioHojaCabify(periodoCerrado, { manual: false })
 
       // Actualizar estado local
       setPeriodo(prev => prev ? {
@@ -7257,11 +7965,6 @@ export function ReporteFacturacionTab() {
   //   setSemanaActual(getSemanaArgentina(new Date()))
   // }
 
-  function salirVistaPrevia() {
-    setModoVistaPrevia(false)
-    setVistaPreviaData([])
-  }
-
 
   function cerrarDetalle() {
     setShowDetalle(false)
@@ -7857,214 +8560,15 @@ export function ReporteFacturacionTab() {
       // Crear Set de conductores con saldos pendientes para marcarlos en el preview
       const conductoresConSaldosPendientes = new Set(pendientes.map(p => p.conductorId))
 
-      // Fechas del período
-      const fechaEmision = parseISO(per.fecha_fin)
-      const fechaVencimiento = addWeeks(parseISO(per.fecha_fin), 1)
-      // Map de IVA por código de concepto (desde tabla conceptos_nomina)
-      const ivaConceptoMap = new Map<string, number>(
-        conceptosNomina.map(c => [c.codigo, c.iva_porcentaje || 0])
-      )
-
-      // Función para crear fila SiFactura (para preview)
-      const crearFilaPreview = (
-        numero: number,
-        fact: FacturacionConductor,
-        total: number,
-        codigoProducto: string,
-        descripcionAdicional: string,
-        facturacionId?: string,
-        detalleId?: string
-      ): FacturacionPreviewRow => {
-        // Redondear total a 2 decimales para evitar errores de punto flotante
-        total = Math.round(total * 100) / 100
-
-        // Tipo de factura: A solo con monotributo y CUIT completo (ver utils/tipoFactura)
-        const tieneCuit = esFacturaA(fact.conductor_cuit, monotributoMap.get(normalizeDni(fact.conductor_dni)))
-        const tipoFactura = tieneCuit ? 'FACTURA_A' : 'FACTURA_B'
-        const condicionIva = tieneCuit ? 'RESPONSABLE_INSCRIPTO' : 'CONSUMIDOR_FINAL'
-        const email = emailMap.get(normalizeDni(fact.conductor_dni)) || ''
-
-        // NUMERO CUIL = DNI, NUMERO DNI = CUIT
-        const numeroCuil = fact.conductor_dni || ''
-        const numeroDni = fact.conductor_cuit || ''
-
-        // Determinar IVA según concepto (desde tabla conceptos_nomina)
-        const ivaPctConcepto = ivaConceptoMap.get(codigoProducto) || 0
-        const tieneIva = ivaPctConcepto > 0
-
-        let netoGravado = 0
-        let ivaAmount = 0
-        let exento = 0
-        let ivaPorcentaje = 'IVA_EXENTO'
-
-        if (tieneIva) {
-          netoGravado = Math.round((total / (1 + ivaPctConcepto / 100)) * 100) / 100
-          ivaAmount = Math.round((total - netoGravado) * 100) / 100
-          ivaPorcentaje = `IVA_${ivaPctConcepto}`
-        } else {
-          exento = total
-        }
-
-        // Validaciones
-        let tieneError = false
-        let errorMsg = ''
-        if (!numeroCuil && !numeroDni) {
-          tieneError = true
-          errorMsg = 'Sin DNI ni CUIT'
-        }
-
-        return {
-          numero,
-          fechaEmision,
-          fechaVencimiento,
-          puntoVenta: 5,
-          tipoFactura,
-          tipoDocumento: tieneCuit ? 'CUIT' : 'DNI',
-          numeroCuil,
-          numeroDni,
-          total,
-          cobrado: 0,
-          condicionIva,
-          condicionVenta: 'CTA_CTE',
-          razonSocial: fact.conductor_nombre,
-          domicilio: '',
-          codigoProducto,
-          descripcionAdicional,
-          email,
-          nota: '',
-          moneda: 'PES',
-          tipoCambio: 1,
-          netoGravado,
-          ivaAmount,
-          exento,
-          totalRepetido: total,
-          ivaPorcentaje,
-          generarAsiento: 'SI',
-          cuentaDebito: 4500007,
-          cuentaCredito: 0,
-          referencia: 'ND',
-          check: '',
-          conductorId: fact.conductor_id,
-          tieneError,
-          errorMsg,
-          facturacionId,
-          detalleId,
-          tieneSaldosPendientes: conductoresConSaldosPendientes.has(fact.conductor_id),
-          grupoFlota: fact.grupo_flota || null
-        }
-      }
-
-      // Generar filas para preview
-      const filasPreview: FacturacionPreviewRow[] = []
-      let numeroFactura = 1
-
-      // Agrupar detalles por facturacion_id — O(n) en vez de O(n×m) en el loop
-      const detallesPorFacturacion = new Map<string, any[]>()
-      ;(detallesTyped as any[]).forEach((d: any) => {
-        const id = d.facturacion_conductores?.id
-        if (!id) return
-        const arr = detallesPorFacturacion.get(id) || []
-        arr.push(d)
-        detallesPorFacturacion.set(id, arr)
+      const filasPreview = armarFilasSiFactura({
+        facts: baseFacts,
+        detalles: detallesTyped,
+        fechaFin: per.fecha_fin,
+        emailMap,
+        monotributoMap,
+        ivaConceptoMap: new Map<string, number>(conceptosNomina.map(c => [c.codigo, c.iva_porcentaje || 0])),
+        conductoresConSaldosPendientes,
       })
-
-      // Procesar cada facturación
-      for (const fact of baseFacts) {
-        const detallesConductor = detallesPorFacturacion.get(fact.id) || []
-
-        if (detallesConductor.length > 0) {
-          for (const det of detallesConductor) {
-            if (det.total <= 0) continue
-
-            // Promociones: en SiFactura van como descuento (P004, el producto que conoce el
-            // sistema de facturación) con el código de la promoción en la descripción.
-            // El pago diario de la licencia B1 no va: es un pago del conductor, no un descuento.
-            if (det.referencia_tipo === REFERENCIA_PROMOCION) {
-              if (esPagoPromocionB1(det.descripcion)) continue
-              const filaPromo = crearFilaPreview(
-                numeroFactura++,
-                fact,
-                det.total,
-                'P004',
-                textoLineaPromocion(det.concepto_codigo, det.concepto_descripcion || ''),
-                fact.id,
-                det.id
-              )
-              // El 10% del alquiler se proyecta junto con el alquiler (Proyectado ON)
-              if (leerCalculoPromocion(det.descripcion)?.tipo === 'alquiler') filaPromo.promoAlquiler = true
-              filasPreview.push(filaPromo)
-              continue
-            }
-
-            let descripcionAdicional = ''
-            if (det.concepto_codigo === 'P001') {
-              descripcionAdicional = 'Alquiler Turno Diurno'
-            } else if (det.concepto_codigo === 'P002') {
-              descripcionAdicional = 'Alquiler a Cargo'
-            } else if (det.concepto_codigo === 'P013') {
-              descripcionAdicional = 'Alquiler Turno Nocturno'
-            } else if (det.concepto_codigo === 'P014') {
-              descripcionAdicional = 'Alquiler Turno Diurno Sin GNC'
-            } else if (det.concepto_codigo === 'P015') {
-              descripcionAdicional = 'Alquiler Turno Nocturno Sin GNC'
-            } else if (det.concepto_codigo === 'P016') {
-              descripcionAdicional = 'Alquiler a Cargo Sin GNC'
-            } else if (det.concepto_codigo === 'P003') {
-              descripcionAdicional = `Cuota de Garantía ${(fact.cuota_garantia_numero || '1').toString().split(' de ')[0]}`
-            } else if (det.concepto_codigo === 'P005') {
-              descripcionAdicional = 'Peajes'
-            } else if (det.concepto_codigo === 'P006') {
-              descripcionAdicional = det.concepto_descripcion || 'Exceso de Kilometraje'
-            } else if (det.concepto_codigo === 'P007') {
-              descripcionAdicional = det.concepto_descripcion || 'Penalidades'
-            } else if (det.concepto_codigo === 'P004') {
-              descripcionAdicional = det.concepto_descripcion || 'Descuento a Favor'
-            } else if (det.concepto_descripcion) {
-              descripcionAdicional = det.concepto_descripcion
-            }
-
-            filasPreview.push(crearFilaPreview(
-              numeroFactura++,
-              fact,
-              det.total,
-              det.concepto_codigo,
-              descripcionAdicional,
-              fact.id,
-              det.id
-            ))
-          }
-        } else {
-          // Sin detalles, crear filas basadas en subtotales (sin IDs de detalle)
-          if (fact.subtotal_alquiler > 0) {
-            const tieneGncFallback = fact.tiene_gnc !== false
-            const codigoAlquiler = fact.tipo_alquiler === 'CARGO'
-              ? (tieneGncFallback ? 'P002' : 'P016')
-              : (tieneGncFallback ? 'P001' : 'P014')
-            const descAlquiler = fact.tipo_alquiler === 'CARGO'
-              ? (tieneGncFallback ? 'Alquiler a Cargo' : 'Alquiler a Cargo Sin GNC')
-              : (tieneGncFallback ? 'Alquiler Turno Diurno' : 'Alquiler Turno Diurno Sin GNC')
-            filasPreview.push(crearFilaPreview(
-              numeroFactura++,
-              fact,
-              fact.subtotal_alquiler,
-              codigoAlquiler,
-              descAlquiler,
-              fact.id
-            ))
-          }
-
-          if (fact.subtotal_garantia > 0) {
-            filasPreview.push(crearFilaPreview(
-              numeroFactura++,
-              fact,
-              fact.subtotal_garantia,
-              'P003',
-              `Cuota de Garantía ${(fact.cuota_garantia_numero || '1').toString().split(' de ')[0]}`,
-              fact.id
-            ))
-          }
-        }
-      }
 
       if (filasPreview.length === 0) {
         Alerta.fire('Sin datos', 'No hay conceptos para exportar a SiFactura', 'warning')
@@ -8083,13 +8587,154 @@ export function ReporteFacturacionTab() {
   }
 
   // Exportar a Excel Facturación (desde el preview)
-  async function exportarSiFacturaExcel(filteredRows?: FacturacionPreviewRow[]) {
+  async function exportarSiFacturaExcel(
+    filteredRows?: FacturacionPreviewRow[],
+    filtroFila?: (row: FacturacionPreviewRow) => boolean,
+  ) {
     const XLSX = await import('xlsx')
-    const dataToExport = filteredRows && filteredRows.length > 0 ? filteredRows : siFacturaPreviewData
-    if (dataToExport.length === 0) return
+    const filasSemanaVista = filteredRows && filteredRows.length > 0 ? filteredRows : siFacturaPreviewData
+    if (filasSemanaVista.length === 0) return
+
+    // Semana que se está viendo + semanas generadas de la sede, para el consolidado
+    const semanaVista = periodo ? periodo.semana : getISOWeek(semanaActual.inicio)
+    const anioVista = periodo ? periodo.anio : getISOWeekYear(semanaActual.inicio)
+    const sedeExport = periodo?.sede_id || sedeActualId || sedeUsuario?.id || null
+    const claveSemana = (s: number, a: number) => a * 100 + s
+    type OpcionSemana = { semana: number; anio: number; inicio: string; fin: string; estado: string }
+    const opciones = new Map<number, OpcionSemana>()
+    {
+      let q = (supabase.from('periodos_facturacion') as any)
+        .select('semana, anio, fecha_inicio, fecha_fin, estado')
+        .order('fecha_inicio', { ascending: false })
+      if (sedeExport) q = q.eq('sede_id', sedeExport)
+      const { data: periodosSede } = await q
+      for (const p of (periodosSede || []) as OpcionSemana[]) {
+        opciones.set(claveSemana(p.semana, p.anio), {
+          semana: p.semana, anio: p.anio, inicio: (p as any).fecha_inicio, fin: (p as any).fecha_fin, estado: p.estado,
+        })
+      }
+      opciones.set(claveSemana(semanaVista, anioVista), {
+        semana: semanaVista,
+        anio: anioVista,
+        inicio: periodo?.fecha_inicio || format(semanaActual.inicio, 'yyyy-MM-dd'),
+        fin: periodo?.fecha_fin || format(semanaActual.fin, 'yyyy-MM-dd'),
+        estado: periodo?.estado || 'abierto',
+      })
+    }
+    // De la más vieja a la más nueva: así quedan en el Excel, de arriba hacia abajo
+    const listaSemanas = [...opciones.entries()].sort((x, y) => x[0] - y[0])
+
+    // Tope por descarga: cada semana es una consulta más, así no se hace eterna
+    const MAX_SEMANAS_EXPORT = 5
+    let elegidas = [claveSemana(semanaVista, anioVista)]
+    if (listaSemanas.length > 1) {
+      const fmtDia = (f: string) => format(parseISO(f), 'dd/MM')
+      const anios = [...new Set(listaSemanas.map(([, o]) => o.anio))].sort((x, y) => y - x)
+      const items = listaSemanas.map(([clave, o]) => `
+        <label data-anio="${o.anio}" style="display:${o.anio === anioVista ? 'flex' : 'none'};align-items:center;gap:10px;padding:7px 10px;border-radius:6px;cursor:pointer;font-size:13px;">
+          <input type="checkbox" class="exp-semana" value="${clave}" ${clave === claveSemana(semanaVista, anioVista) ? 'checked' : ''} style="accent-color:#ff0033;width:15px;height:15px;">
+          <span style="font-weight:600;min-width:44px;">S${o.semana}</span>
+          <span style="color:#6B7280;">${fmtDia(o.inicio)} al ${fmtDia(o.fin)}/${o.anio}</span>
+          <span style="margin-left:auto;font-size:11px;color:${o.estado === 'cerrado' ? '#6B7280' : '#16a34a'};">${o.estado === 'cerrado' ? 'Cerrada' : 'Abierta'}</span>
+        </label>`).join('')
+      const r = await Alerta.fire({
+        title: 'Exportar facturación',
+        html: `<div style="text-align:left;">
+          <p style="margin:0 0 8px 0;font-size:12px;color:#6B7280;">Elegí hasta ${MAX_SEMANAS_EXPORT} semanas. Van en un solo Excel, una debajo de la otra, de la más vieja a la más nueva.</p>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+            <label for="exp-anio" style="font-size:12px;color:#374151;font-weight:500;">Año</label>
+            <select id="exp-anio" style="padding:5px 8px;border:1px solid #D1D5DB;border-radius:6px;font-size:13px;">
+              ${anios.map(a => `<option value="${a}" ${a === anioVista ? 'selected' : ''}>${a}</option>`).join('')}
+            </select>
+            <span id="exp-elegidas" style="margin-left:auto;font-size:12px;color:#6B7280;"></span>
+          </div>
+          <div class="exp-semanas" style="max-height:320px;overflow-y:auto;border:1px solid #E5E7EB;border-radius:8px;padding:4px;">${items}</div>
+        </div>`,
+        showCancelButton: true,
+        confirmButtonText: 'Descargar',
+        cancelButtonText: 'Cancelar',
+        confirmButtonColor: '#ff0033',
+        width: 420,
+        didOpen: () => {
+          const popup = Alerta.getPopup()
+          if (!popup) return
+          // Lo elegido (también de otros años) se ve arriba a la derecha; con el tope
+          // alcanzado, el resto queda deshabilitado
+          const contar = () => {
+            const tildadas = [...popup.querySelectorAll<HTMLInputElement>('input.exp-semana:checked')]
+            const lleno = tildadas.length >= MAX_SEMANAS_EXPORT
+            popup.querySelectorAll<HTMLInputElement>('input.exp-semana').forEach(el => {
+              el.disabled = lleno && !el.checked
+              const label = el.closest('label')
+              if (label) { label.style.opacity = el.disabled ? '0.45' : '1'; label.style.cursor = el.disabled ? 'not-allowed' : 'pointer' }
+            })
+            const marcadas = tildadas
+              .map(el => Number(el.value))
+              .sort((x, y) => x - y)
+              .map(c => `S${c % 100}${Math.floor(c / 100) !== anioVista ? `/${Math.floor(c / 100)}` : ''}`)
+            const etiqueta = popup.querySelector<HTMLElement>('#exp-elegidas')
+            if (etiqueta) {
+              etiqueta.textContent = marcadas.length
+                ? `${marcadas.length}/${MAX_SEMANAS_EXPORT}: ${marcadas.join(', ')}`
+                : 'Ninguna elegida'
+            }
+          }
+          popup.querySelectorAll('input.exp-semana').forEach(el => el.addEventListener('change', contar))
+          popup.querySelector<HTMLSelectElement>('#exp-anio')?.addEventListener('change', (e) => {
+            const anio = (e.target as HTMLSelectElement).value
+            popup.querySelectorAll<HTMLElement>('label[data-anio]').forEach(l => {
+              l.style.display = l.dataset.anio === anio ? 'flex' : 'none'
+            })
+          })
+          contar()
+          // Que se vea la semana que se está viendo (ya marcada)
+          popup.querySelector<HTMLElement>('input.exp-semana:checked')
+            ?.closest('label')?.scrollIntoView({ block: 'nearest' })
+        },
+        preConfirm: () => {
+          const marcadas = [...(Alerta.getPopup()?.querySelectorAll<HTMLInputElement>('input.exp-semana:checked') || [])]
+            .map(el => Number(el.value))
+          if (marcadas.length === 0) {
+            Alerta.showValidationMessage('Elegí al menos una semana')
+            return false
+          }
+          if (marcadas.length > MAX_SEMANAS_EXPORT) {
+            Alerta.showValidationMessage(`Máximo ${MAX_SEMANAS_EXPORT} semanas por descarga`)
+            return false
+          }
+          return marcadas
+        },
+      })
+      if (!r.isConfirmed || !Array.isArray(r.value)) return
+      elegidas = (r.value as number[]).sort((x, y) => x - y)
+    }
 
     setExportingSiFactura(true)
     try {
+      // Filas de cada semana elegida, en orden. La semana que se está viendo va tal cual
+      // (con lo editado y los filtros); las otras se arman desde la base con los mismos filtros.
+      const ivaConceptoMap = new Map<string, number>(conceptosNomina.map(c => [c.codigo, c.iva_porcentaje || 0]))
+      const sinFacturacion: string[] = []
+      const dataToExport: FacturacionPreviewRow[] = []
+      for (const clave of elegidas) {
+        const o = opciones.get(clave)
+        if (!o) continue
+        if (clave === claveSemana(semanaVista, anioVista)) {
+          dataToExport.push(...filasSemanaVista)
+          continue
+        }
+        const filas = await cargarFilasSiFacturaDeSemana(o.semana, o.anio, sedeExport, ivaConceptoMap)
+        if (!filas || filas.length === 0) {
+          sinFacturacion.push(`S${o.semana}`)
+          continue
+        }
+        dataToExport.push(...(filtroFila ? filas.filter(filtroFila) : filas))
+      }
+      if (dataToExport.length === 0) {
+        showWarning('Sin datos', 'Las semanas elegidas no tienen líneas para exportar')
+        return
+      }
+      // Cada semana va tal cual saldría sola (con su numeración), una debajo de la otra
       const wb = XLSX.utils.book_new()
 
       // Headers SiFactura (sin descripciones)
@@ -8175,13 +8820,19 @@ export function ReporteFacturacionTab() {
 
       XLSX.utils.book_append_sheet(wb, ws, 'Encabezado ')
 
-      // Usar período si existe, sino semanaActual
-      const semanaNum = periodo ? periodo.semana : getISOWeek(semanaActual.inicio)
-      const anioNum = periodo ? periodo.anio : getISOWeekYear(semanaActual.inicio)
-      const nombreArchivo = `Facturacion_Semana${semanaNum}_${anioNum}.xlsx`
+      const primera = opciones.get(elegidas[0])!
+      const ultima = opciones.get(elegidas[elegidas.length - 1])!
+      const nombreArchivo = elegidas.length === 1
+        ? `Facturacion_Semana${primera.semana}_${primera.anio}.xlsx`
+        : primera.anio === ultima.anio
+          ? `Facturacion_S${primera.semana}-S${ultima.semana}_${primera.anio}.xlsx`
+          : `Facturacion_S${primera.semana}_${primera.anio}-S${ultima.semana}_${ultima.anio}.xlsx`
       XLSX.writeFile(wb, nombreArchivo)
 
       showSuccess('Facturación Exportada', `Se descargó: ${nombreArchivo} (${filasExport.length} líneas)`)
+      if (sinFacturacion.length > 0) {
+        showWarning('Semanas sin facturación', `${sinFacturacion.join(', ')} no tiene facturación generada en esta sede y no se incluyó`)
+      }
     } catch (errorCapturado) {
       console.error('[Facturación] No se pudo exportar el reporte de facturación:', errorCapturado)
       showError('Error', 'No se pudo exportar el reporte de facturación')
@@ -9109,31 +9760,10 @@ export function ReporteFacturacionTab() {
         }
       })
 
-      // Cargar datos de Cabify desde cabify_historico (para valores por defecto, sede-aware)
-      const sedeParaPreviewGen = per.sede_id || sedeActualId
-      const { data: cabifyData } = await supabase
-        .from(getCabifyTable(sedeParaPreviewGen))
-        .select('dni, horas_conectadas, ganancia_total, cobro_app, cobro_efectivo')
-        .gte('fecha_inicio', per.fecha_inicio + 'T00:00:00')
-        .lte('fecha_inicio', per.fecha_fin + 'T23:59:59')
-
-      // Agrupar datos de Cabify por DNI normalizado (sumar si hay múltiples registros)
-      const cabifyMap = new Map<string, { horas: number; ganancia: number; cobroApp: number; efectivo: number }>()
-      ;(cabifyData || []).forEach((record: { dni: string; horas_conectadas: number; ganancia_total: number; cobro_app: number; cobro_efectivo: number }) => {
-        if (record.dni) {
-          const dniKey = normalizeDni(record.dni)
-          const existing = cabifyMap.get(dniKey) || { horas: 0, ganancia: 0, cobroApp: 0, efectivo: 0 }
-          cabifyMap.set(dniKey, {
-            horas: existing.horas + (Number(record.horas_conectadas) || 0),
-            ganancia: existing.ganancia + (Number(record.ganancia_total) || 0),
-            cobroApp: existing.cobroApp + (Number(record.cobro_app) || 0),
-            efectivo: existing.efectivo + (Number(record.cobro_efectivo) || 0)
-          })
-        }
-      })
-
       const fechaInicio = parseISO(per.fecha_inicio)
       const fechaFin = parseISO(per.fecha_fin)
+
+      const semanaCerradaCabify = !!periodo && (periodo.estado || '').toLowerCase() === 'cerrado' && !modoVistaPrevia
 
       // Proyección: si estamos dentro de la semana del período, proyectar a semana completa
       const hoyPeriodo = startOfDay(new Date())
@@ -9157,7 +9787,6 @@ export function ReporteFacturacionTab() {
       // Generar filas para el preview
       const previewRows: CabifyPreviewRow[] = facturacionesBase.map(f => {
         const email = emailMap.get(normalizeDni(f.conductor_dni)) || ''
-        const cabifyInfo = cabifyMap.get(normalizeDni(f.conductor_dni)) || { horas: 0, ganancia: 0, cobroApp: 0, efectivo: 0 }
         const savedData = savedDataMap.get(f.conductor_id)
 
         // Si hay datos guardados, usarlos; sino usar los calculados
@@ -9174,10 +9803,6 @@ export function ReporteFacturacionTab() {
             importeContrato: Number(savedData.importe_contrato) || 0,
             excedentes: Number(savedData.excedentes) || 0,
             conductorId: f.conductor_id,
-            horasConexion: Number(savedData.horas_conexion) || 0,
-            importeGenerado: Number(savedData.importe_generado) || 0,
-            importeGeneradoConBonos: Number(savedData.importe_generado_bonos) || 0,
-            generadoEfectivo: Number(savedData.generado_efectivo) || 0,
             id: savedData.id,
             flotaPrioritaria: f.grupo_flota || null
           }
@@ -9199,7 +9824,8 @@ export function ReporteFacturacionTab() {
           diasProyectados = Number((f as any)._diasProyectados) || diasCobrados
           descuentoPromoProyectado = proyectadoPromoAlquilerMap.get(f.conductor_id)?.extra || 0
         }
-        importeContrato = Math.round(importeContrato)
+        // Semana completa (7 días): redondeado a ,00; con menos días, con sus centavos.
+        importeContrato = contratoCabify(importeContrato, diasProyectados)
 
         // Montos por modalidad: la facturación guardada no los trae, se reparten del contrato
         // según los días de cada modalidad para que el detalle sume lo mismo que la columna.
@@ -9217,14 +9843,19 @@ export function ReporteFacturacionTab() {
         // Saldo de hoy (deuda positiva). Sin registro en saldos, el guardado en la facturación.
         const saldoGuardado = f.saldo_anterior || 0
         const saldoActual = saldoActualByConductor.get(f.conductor_id)
-        const saldoPendiente = saldoActual !== undefined
-          ? (Math.abs(saldoActual) < 0.01 ? 0 : Math.round(-saldoActual * 100) / 100)
-          : saldoGuardado
+        // Semana cerrada: el saldo guardado. El de hoy ya incluye la deuda de esta semana
+        // (el cierre la pasa al saldo) y los pagos posteriores: se contaría dos veces.
+        const saldoPendiente = semanaCerradaCabify || saldoActual === undefined
+          ? saldoGuardado
+          : (Math.abs(saldoActual) < 0.01 ? 0 : Math.round(-saldoActual * 100) / 100)
         const pagosPosteriores = Math.round((saldoGuardado - saldoPendiente) * 100) / 100
         const descuentosProyectados = (f.subtotal_descuentos || 0) + descuentoPromoProyectado
         // Toshipass (tarifa nueva) reemplaza a la garantía: nunca vienen los dos, va en excedentes igual
         const subtotalCargosRecalcCerrado = actualAlquiler + (f.subtotal_garantia || 0) + (f.monto_toshipass || 0) + peajesRealesCerrado + (f.monto_excesos || 0) + (f.monto_penalidades || 0)
-        const excedentes = Math.round((subtotalCargosRecalcCerrado - descuentosProyectados - actualAlquiler + saldoPendiente) * 100) / 100
+        // Semana cerrada: igual que lo que se manda a la hoja (total a pagar - alquiler).
+        const excedentes = semanaCerradaCabify
+          ? montosCabifySemanaCerrada(f).excedentes
+          : Math.round((subtotalCargosRecalcCerrado - descuentosProyectados - actualAlquiler + saldoPendiente) * 100) / 100
 
         return {
           anio: per.anio,
@@ -9238,10 +9869,6 @@ export function ReporteFacturacionTab() {
           importeContrato,
           excedentes,
           conductorId: f.conductor_id,
-          horasConexion: cabifyInfo.horas,
-          importeGenerado: cabifyInfo.ganancia,
-          importeGeneradoConBonos: cabifyInfo.cobroApp,
-          generadoEfectivo: cabifyInfo.efectivo,
           flotaPrioritaria: f.grupo_flota || null,
           detalle: {
             diasTrabajados: diasProyectados,
@@ -9286,15 +9913,19 @@ export function ReporteFacturacionTab() {
           importeContrato: Number(record.importe_contrato) || 0,
           excedentes: Number(record.excedentes) || 0,
           conductorId: record.conductor_id,
-          horasConexion: Number(record.horas_conexion) || 0,
-          importeGenerado: Number(record.importe_generado) || 0,
-          importeGeneradoConBonos: Number(record.importe_generado_bonos) || 0,
-          generadoEfectivo: Number(record.generado_efectivo) || 0,
           id: record.id
         })
       }
 
       // Ordenar alfabéticamente
+      // Cabify no acepta negativos: el saldo a favor se resta del contrato (igual que en la hoja).
+      for (const row of previewRows) {
+        const m = ajustarNegativoCabify(row.importeContrato, row.excedentes)
+        row.importeContrato = m.importeContrato
+        row.excedentes = m.excedentes
+        row.requiereRevision = m.requiereRevision
+      }
+
       previewRows.sort((a, b) => a.conductor.localeCompare(b.conductor, 'es'))
 
       setCabifyPreviewData(previewRows)
@@ -9307,75 +9938,36 @@ export function ReporteFacturacionTab() {
     }
   }
 
-  // Exportar Facturación Cabify desde el Preview
-  async function exportarCabifyExcel(filtered?: CabifyPreviewRow[]) {
-    const XLSX = await import('xlsx')
-    const dataToExport = (filtered && filtered.length > 0) ? filtered : cabifyPreviewData
+  // Exportar Facturación Cabify desde el Preview: mismo formato que la hoja de Cabify del
+  // grupo, para pegarlo a mano si el envío automático falla.
+  async function exportarCabifyExcel(filtered: CabifyPreviewRow[], grupo: GrupoHojaCabify | null) {
+    const dataToExport = filtered.length > 0 ? filtered : cabifyPreviewData
     if (dataToExport.length === 0) return
 
     setExportingCabify(true)
     try {
-      const semana = dataToExport[0].semana
-      const anio = dataToExport[0].anio
-
-      // Fechas como número de Excel (días desde 1/1/1900)
-      const fechaInicioExcel = Math.floor((dataToExport[0].fechaInicial.getTime() - new Date(1899, 11, 30).getTime()) / 86400000)
-      const fechaFinExcel = Math.floor((dataToExport[0].fechaFinal.getTime() - new Date(1899, 11, 30).getTime()) / 86400000)
-
-      const wb = XLSX.utils.book_new()
-
-      // Formato Cabify: cada fila es un conductor (todas las columnas del Excel)
-      const cabifyData: (string | number | null)[][] = [
-        ['Año', 'Semana Fact.', 'Fecha Inicial', 'Fecha Final', 'Conductor', 'Email', 'Patente', 'DNI', 'Importe Contrato', 'EXCEDENTES', '#DO', 'Horas de conexion', 'Importe Generado', 'Importe Generado (con bonos)', 'Generado efectivo']
-      ]
-
-      dataToExport.forEach(row => {
-        cabifyData.push([
-          row.anio,
-          row.semana,
-          fechaInicioExcel,
-          fechaFinExcel,
-          row.conductor,
-          row.email,
-          row.patente,
-          row.dni,
-          row.importeContrato,
-          row.excedentes,
-          '', // #DO - vacío, lo llena Cabify
-          row.horasConexion,
-          row.importeGenerado,
-          row.importeGeneradoConBonos,
-          row.generadoEfectivo
-        ])
-      })
-
-      const ws = XLSX.utils.aoa_to_sheet(cabifyData)
-
-      // Formato de columnas
-      ws['!cols'] = [
-        { wch: 6 },   // Año
-        { wch: 12 },  // Semana Fact.
-        { wch: 14 },  // Fecha Inicial
-        { wch: 14 },  // Fecha Final
-        { wch: 30 },  // Conductor
-        { wch: 35 },  // Email
-        { wch: 12 },  // Patente
-        { wch: 12 },  // DNI
-        { wch: 16 },  // Importe Contrato
-        { wch: 14 },  // EXCEDENTES
-        { wch: 8 },   // #DO
-        { wch: 16 },  // Horas de conexion
-        { wch: 16 },  // Importe Generado
-        { wch: 22 },  // Importe Generado (con bonos)
-        { wch: 16 }   // Generado efectivo
-      ]
-
-      XLSX.utils.book_append_sheet(wb, ws, 'Facturación Cabify')
-
-      const nombreArchivo = `Facturacion_Cabify_S${semana}_${anio}.xlsx`
-      XLSX.writeFile(wb, nombreArchivo)
-
-      showSuccess('Reporte Cabify Exportado', `Se descargó: ${nombreArchivo}`)
+      const primera = dataToExport[0]
+      const { nombreArchivo, ajustadas, requierenRevision } = await descargarExcelHojaCabify(
+        dataToExport,
+        grupo,
+        {
+          anio: primera.anio,
+          semana: primera.semana,
+          fechaInicio: format(primera.fechaInicial, 'yyyy-MM-dd'),
+          fechaFin: format(primera.fechaFinal, 'yyyy-MM-dd'),
+        },
+      )
+      if (requierenRevision.length > 0) {
+        showWarning(
+          'Descargado con filas a revisar',
+          `${requierenRevision.length} fila(s) salieron en 0 porque el saldo a favor supera el contrato: ${requierenRevision.join(', ')}`,
+        )
+      } else {
+        const notaAjuste = ajustadas.length > 0
+          ? ` (${ajustadas.length} con excedente negativo restado del contrato)`
+          : ''
+        showSuccess('Reporte Cabify Exportado', `Se descargó: ${nombreArchivo}${notaAjuste}`)
+      }
     } catch (errorCapturado) {
       console.error('[Facturación] No se pudo exportar el reporte de Cabify:', errorCapturado)
       showError('Error', 'No se pudo exportar el reporte de Cabify')
@@ -9407,10 +9999,6 @@ export function ReporteFacturacionTab() {
           vehiculo_patente: row.patente,
           importe_contrato: row.importeContrato,
           excedentes: row.excedentes,
-          horas_conexion: row.horasConexion,
-          importe_generado: row.importeGenerado,
-          importe_generado_bonos: row.importeGeneradoConBonos,
-          generado_efectivo: row.generadoEfectivo,
           updated_at: new Date().toISOString()
         }
 
@@ -10740,6 +11328,20 @@ export function ReporteFacturacionTab() {
     return { semana, anio, inicio, fin }
   }, [semanaActual])
 
+  // La semana que se está viendo queda en la URL (sin sumar entradas al historial).
+  useEffect(() => {
+    const semanaTxt = String(infoSemana.semana)
+    const anioTxt = String(infoSemana.anio)
+    if (searchParams.get('semana') === semanaTxt && searchParams.get('anio') === anioTxt) return
+    setSearchParams(prev => {
+      const next = new URLSearchParams(prev)
+      next.set('semana', semanaTxt)
+      next.set('anio', anioTxt)
+      return next
+    }, { replace: true })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [infoSemana.semana, infoSemana.anio])
+
   // Lista de semanas disponibles desde periodos_facturacion (BD)
   const [semanasDisponibles, setSemanasDisponibles] = useState<{ value: string; semana: number; anio: number; inicioFmt: string; finFmt: string; inicio: Date; fin: Date }[]>([])
   const [dropdownAbierto, setDropdownAbierto] = useState(false)
@@ -11178,10 +11780,6 @@ export function ReporteFacturacionTab() {
       ? format(parseISO(periodo.fecha_fin), 'dd/MM/yyyy')
       : format(semanaActual.fin, 'dd/MM/yyyy')
 
-    // Detectar si es proyección (hoy < fin de semana/período)
-    const finSemanaRef = periodo ? parseISO(periodo.fecha_fin) : semanaActual.fin
-    const esProyeccionCabify = startOfDay(new Date()) < finSemanaRef
-
     return (
       <CabifyPreviewTable
         data={cabifyPreviewData}
@@ -11190,7 +11788,6 @@ export function ReporteFacturacionTab() {
         fechaInicio={fechaInicioStr}
         fechaFin={fechaFinStr}
         periodoId={undefined}
-        proyectadoA={esProyeccionCabify ? fechaFinStr : undefined}
         onClose={() => {
           setShowCabifyPreview(false)
           setCabifyPreviewData([])
@@ -11320,20 +11917,17 @@ export function ReporteFacturacionTab() {
               </span>
             </div>
           )}
+          {/* Semana en curso sin generar (la anterior sigue abierta): se ve igual que una
+              semana abierta; los números se calculan al momento */}
+          {!periodo && modoVistaPrevia && (
+            <div className="fact-periodo-estado fact-periodo-estado--abierto">
+              <AlertCircle size={16} style={{ color: 'var(--badge-green-text)' }} />
+              <span style={{ fontSize: '13px', color: 'var(--text-primary)' }}>
+                Estado del período: <strong>ABIERTO</strong>
+              </span>
+            </div>
+          )}
         </div>
-        {/* Vista Previa indicator inline */}
-        {modoVistaPrevia && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 12px', background: 'var(--badge-blue-bg)', borderRadius: 'var(--radius-sm)', border: '1px solid var(--color-info)' }}>
-            <Calculator size={14} style={{ color: 'var(--color-info)', flexShrink: 0 }} />
-            <span style={{ fontSize: '11px', fontWeight: 600, color: 'var(--badge-blue-text)', whiteSpace: 'nowrap' }}>VISTA PREVIA</span>
-            <button onClick={cargarVistaPrevia} disabled={loadingVistaPrevia} style={{ display: 'flex', alignItems: 'center', gap: '4px', padding: '4px 8px', background: 'var(--color-info)', color: 'white', border: 'none', borderRadius: 'var(--radius-xs)', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap' }}>
-              <RefreshCw size={12} className={loadingVistaPrevia ? 'spinning' : ''} /> Recalcular
-            </button>
-            <button onClick={salirVistaPrevia} style={{ padding: '4px 8px', background: 'var(--bg-primary)', color: 'var(--text-primary)', border: '1px solid var(--border-primary)', borderRadius: 'var(--radius-xs)', fontSize: '11px', cursor: 'pointer' }}>
-              Salir
-            </button>
-          </div>
-        )}
         <div className="fact-semana-actions">
           {/* Botón Generar - solo cuando NO existe período Y la semana anterior está cerrada */}
           {!periodo && !loading && periodoAnteriorCerrado && (
@@ -11353,9 +11947,20 @@ export function ReporteFacturacionTab() {
           )}
           {/* Mensaje si la semana anterior no está cerrada */}
           {!periodo && !loading && !periodoAnteriorCerrado && (
-            <span style={{ fontSize: '12px', color: '#EF4444', fontWeight: 500 }}>
-              Cierre la semana anterior primero
+            <span style={{ fontSize: '12px', color: '#EF4444', fontWeight: 500, whiteSpace: 'nowrap' }}>
+              Falta cerrar la semana {getISOWeek(subWeeks(semanaActual.inicio, 1))}
             </span>
+          )}
+          {!periodo && modoVistaPrevia && (
+            <button
+              className="fact-btn-primary fact-btn--recalcular"
+              onClick={cargarVistaPrevia}
+              disabled={loadingVistaPrevia || loading}
+              title="Volver a calcular la semana con los datos de este momento"
+            >
+              <Calculator size={14} className={loadingVistaPrevia ? 'spinning' : ''} />
+              Recalcular
+            </button>
           )}
           {/* Botón Recalcular — cuatro estados según el candado.
               Antes se deshabilitaba con periodo.estado === 'procesando', que es
@@ -11427,28 +12032,9 @@ export function ReporteFacturacionTab() {
               Reabrir Período
             </button>
            )}
-          {/* Botón Discrepancias - siempre visible */}
-          <button
-            className="fact-btn-primary fact-btn--discrepancias"
-            onClick={() => setShowDiscrepancyModal(true)}
-            title="Ver discrepancias de formato entre fuentes de datos"
-          >
-            <AlertTriangle size={14} />
-            Discrepancias
-          </button>
         </div>
       </div>
 
-      {/* Modal de Discrepancias */}
-      {showDiscrepancyModal && (
-        <DiscrepancyReportModal
-          onClose={() => setShowDiscrepancyModal(false)}
-          periodoId={periodo?.id || null}
-          periodoInicio={periodo?.fecha_inicio || format(semanaActual.inicio, 'yyyy-MM-dd')}
-          periodoFin={periodo?.fecha_fin || format(semanaActual.fin, 'yyyy-MM-dd')}
-          sedeId={periodo?.sede_id || sedeActualId || null}
-        />
-      )}
 
 
       {/* Vista Previa Mode */}
@@ -11919,6 +12505,20 @@ export function ReporteFacturacionTab() {
                   <button className="fact-btn-export fact-btn--preview" onClick={prepararCabifyPreviewDesdeFacturacion} disabled={loadingCabifyPreview || facturacionesFiltradas.length === 0}>
                     {loadingCabifyPreview ? <Loader2 size={12} className="spinning" /> : <Eye size={12} />} Prev. Cabify
                   </button>
+                  {periodo && hojaCabifyAviso?.periodoId === periodo.id && (hojaCabifyAviso.enviando ? (
+                    <span className="fact-btn-export fact-btn--preview" style={{ cursor: 'default', opacity: 0.8 }} title="Escribiendo la semana en las hojas de Cabify de los grupos">
+                      <Loader2 size={12} className="spinning" /> Enviando hoja Cabify
+                    </span>
+                  ) : hojaCabifyAviso.problemas.length > 0 && (
+                    <button
+                      className="fact-btn-export fact-btn--preview"
+                      style={{ color: '#dc2626', borderColor: '#fca5a5', background: 'rgba(220, 38, 38, 0.06)' }}
+                      title={hojaCabifyAviso.problemas.map(p => `${p.grupo}: ${p.detalle}`).join('\n')}
+                      onClick={() => void verProblemaHojaCabify(periodo, hojaCabifyAviso.problemas)}
+                    >
+                      <AlertTriangle size={12} /> Hoja Cabify
+                    </button>
+                  ))}
                   {periodo?.estado === 'cerrado' && (
                     <>
                       <input type="file" ref={cabifyFileInputRef} accept=".xlsx,.xls" style={{ display: 'none' }} onChange={handleCabifyFileUpload} />
@@ -12600,7 +13200,6 @@ export function ReporteFacturacionTab() {
                         {periodo
                           ? `${format(parseISO(periodo.fecha_inicio), 'dd/MM')} al ${format(parseISO(periodo.fecha_fin), 'dd/MM/yyyy')}`
                           : `${infoSemana.inicio} al ${infoSemana.fin}/${infoSemana.anio}`}
-                        {modoVistaPrevia && <span style={{ color: '#3B82F6', fontWeight: 500 }}> · Vista Previa</span>}
                       </div>
                     </div>
                     <div style={{
