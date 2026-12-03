@@ -794,6 +794,317 @@ function contarCoberturaToshipass(src: Array<Parameters<typeof coberturaToshipas
   }
 }
 
+/**
+ * Líneas del Preview Facturación (formato SiFactura) de una semana: una por línea de detalle
+ * de cada conductor, en el orden de `facts`. La usan el preview y el Exportar de varias semanas.
+ */
+function armarFilasSiFactura({
+  facts,
+  detalles,
+  fechaFin,
+  emailMap,
+  monotributoMap,
+  ivaConceptoMap,
+  conductoresConSaldosPendientes,
+}: {
+  facts: FacturacionConductor[]
+  detalles: any[]
+  fechaFin: string
+  emailMap: Map<string, any>
+  monotributoMap: Map<string, boolean>
+  ivaConceptoMap: Map<string, number>
+  conductoresConSaldosPendientes: Set<string>
+}): FacturacionPreviewRow[] {
+  // Fechas del período
+  const fechaEmision = parseISO(fechaFin)
+  const fechaVencimiento = addWeeks(parseISO(fechaFin), 1)
+
+  // Función para crear fila SiFactura (para preview)
+  const crearFilaPreview = (
+    numero: number,
+    fact: FacturacionConductor,
+    total: number,
+    codigoProducto: string,
+    descripcionAdicional: string,
+    facturacionId?: string,
+    detalleId?: string
+  ): FacturacionPreviewRow => {
+    // Redondear total a 2 decimales para evitar errores de punto flotante
+    total = Math.round(total * 100) / 100
+
+    // Tipo de factura: A solo con monotributo y CUIT completo (ver utils/tipoFactura)
+    const tieneCuit = esFacturaA(fact.conductor_cuit, monotributoMap.get(normalizeDni(fact.conductor_dni)))
+    const tipoFactura = tieneCuit ? 'FACTURA_A' : 'FACTURA_B'
+    const condicionIva = tieneCuit ? 'RESPONSABLE_INSCRIPTO' : 'CONSUMIDOR_FINAL'
+    const email = emailMap.get(normalizeDni(fact.conductor_dni)) || ''
+
+    // NUMERO CUIL = DNI, NUMERO DNI = CUIT
+    const numeroCuil = fact.conductor_dni || ''
+    const numeroDni = fact.conductor_cuit || ''
+
+    // Determinar IVA según concepto (desde tabla conceptos_nomina)
+    const ivaPctConcepto = ivaConceptoMap.get(codigoProducto) || 0
+    const tieneIva = ivaPctConcepto > 0
+
+    let netoGravado = 0
+    let ivaAmount = 0
+    let exento = 0
+    let ivaPorcentaje = 'IVA_EXENTO'
+
+    if (tieneIva) {
+      netoGravado = Math.round((total / (1 + ivaPctConcepto / 100)) * 100) / 100
+      ivaAmount = Math.round((total - netoGravado) * 100) / 100
+      ivaPorcentaje = `IVA_${ivaPctConcepto}`
+    } else {
+      exento = total
+    }
+
+    // Validaciones
+    let tieneError = false
+    let errorMsg = ''
+    if (!numeroCuil && !numeroDni) {
+      tieneError = true
+      errorMsg = 'Sin DNI ni CUIT'
+    }
+
+    return {
+      numero,
+      fechaEmision,
+      fechaVencimiento,
+      puntoVenta: 5,
+      tipoFactura,
+      tipoDocumento: tieneCuit ? 'CUIT' : 'DNI',
+      numeroCuil,
+      numeroDni,
+      total,
+      cobrado: 0,
+      condicionIva,
+      condicionVenta: 'CTA_CTE',
+      razonSocial: fact.conductor_nombre,
+      domicilio: '',
+      codigoProducto,
+      descripcionAdicional,
+      email,
+      nota: '',
+      moneda: 'PES',
+      tipoCambio: 1,
+      netoGravado,
+      ivaAmount,
+      exento,
+      totalRepetido: total,
+      ivaPorcentaje,
+      generarAsiento: 'SI',
+      cuentaDebito: 4500007,
+      cuentaCredito: 0,
+      referencia: 'ND',
+      check: '',
+      conductorId: fact.conductor_id,
+      tieneError,
+      errorMsg,
+      facturacionId,
+      detalleId,
+      tieneSaldosPendientes: conductoresConSaldosPendientes.has(fact.conductor_id),
+      grupoFlota: fact.grupo_flota || null
+    }
+  }
+
+  // Generar filas para preview
+  const filasPreview: FacturacionPreviewRow[] = []
+  let numeroFactura = 1
+
+  // Agrupar detalles por facturacion_id — O(n) en vez de O(n×m) en el loop
+  const detallesPorFacturacion = new Map<string, any[]>()
+  ;(detalles as any[]).forEach((d: any) => {
+    const id = d.facturacion_conductores?.id
+    if (!id) return
+    const arr = detallesPorFacturacion.get(id) || []
+    arr.push(d)
+    detallesPorFacturacion.set(id, arr)
+  })
+
+  // Procesar cada facturación
+  for (const fact of facts) {
+    const detallesConductor = detallesPorFacturacion.get(fact.id) || []
+
+    if (detallesConductor.length > 0) {
+      for (const det of detallesConductor) {
+        if (det.total <= 0) continue
+
+        // Promociones: en SiFactura van como descuento (P004, el producto que conoce el
+        // sistema de facturación) con el código de la promoción en la descripción.
+        // El pago diario de la licencia B1 no va: es un pago del conductor, no un descuento.
+        if (det.referencia_tipo === REFERENCIA_PROMOCION) {
+          if (esPagoPromocionB1(det.descripcion)) continue
+          const filaPromo = crearFilaPreview(
+            numeroFactura++,
+            fact,
+            det.total,
+            'P004',
+            textoLineaPromocion(det.concepto_codigo, det.concepto_descripcion || ''),
+            fact.id,
+            det.id
+          )
+          // El 10% del alquiler se proyecta junto con el alquiler (Proyectado ON)
+          if (leerCalculoPromocion(det.descripcion)?.tipo === 'alquiler') filaPromo.promoAlquiler = true
+          filasPreview.push(filaPromo)
+          continue
+        }
+
+        let descripcionAdicional = ''
+        if (det.concepto_codigo === 'P001') {
+          descripcionAdicional = 'Alquiler Turno Diurno'
+        } else if (det.concepto_codigo === 'P002') {
+          descripcionAdicional = 'Alquiler a Cargo'
+        } else if (det.concepto_codigo === 'P013') {
+          descripcionAdicional = 'Alquiler Turno Nocturno'
+        } else if (det.concepto_codigo === 'P014') {
+          descripcionAdicional = 'Alquiler Turno Diurno Sin GNC'
+        } else if (det.concepto_codigo === 'P015') {
+          descripcionAdicional = 'Alquiler Turno Nocturno Sin GNC'
+        } else if (det.concepto_codigo === 'P016') {
+          descripcionAdicional = 'Alquiler a Cargo Sin GNC'
+        } else if (det.concepto_codigo === 'P003') {
+          descripcionAdicional = `Cuota de Garantía ${(fact.cuota_garantia_numero || '1').toString().split(' de ')[0]}`
+        } else if (det.concepto_codigo === 'P005') {
+          descripcionAdicional = 'Peajes'
+        } else if (det.concepto_codigo === 'P006') {
+          descripcionAdicional = det.concepto_descripcion || 'Exceso de Kilometraje'
+        } else if (det.concepto_codigo === 'P007') {
+          descripcionAdicional = det.concepto_descripcion || 'Penalidades'
+        } else if (det.concepto_codigo === 'P004') {
+          descripcionAdicional = det.concepto_descripcion || 'Descuento a Favor'
+        } else if (det.concepto_descripcion) {
+          descripcionAdicional = det.concepto_descripcion
+        }
+
+        filasPreview.push(crearFilaPreview(
+          numeroFactura++,
+          fact,
+          det.total,
+          det.concepto_codigo,
+          descripcionAdicional,
+          fact.id,
+          det.id
+        ))
+      }
+    } else {
+      // Sin detalles, crear filas basadas en subtotales (sin IDs de detalle)
+      if (fact.subtotal_alquiler > 0) {
+        const tieneGncFallback = fact.tiene_gnc !== false
+        const codigoAlquiler = fact.tipo_alquiler === 'CARGO'
+          ? (tieneGncFallback ? 'P002' : 'P016')
+          : (tieneGncFallback ? 'P001' : 'P014')
+        const descAlquiler = fact.tipo_alquiler === 'CARGO'
+          ? (tieneGncFallback ? 'Alquiler a Cargo' : 'Alquiler a Cargo Sin GNC')
+          : (tieneGncFallback ? 'Alquiler Turno Diurno' : 'Alquiler Turno Diurno Sin GNC')
+        filasPreview.push(crearFilaPreview(
+          numeroFactura++,
+          fact,
+          fact.subtotal_alquiler,
+          codigoAlquiler,
+          descAlquiler,
+          fact.id
+        ))
+      }
+
+      if (fact.subtotal_garantia > 0) {
+        filasPreview.push(crearFilaPreview(
+          numeroFactura++,
+          fact,
+          fact.subtotal_garantia,
+          'P003',
+          `Cuota de Garantía ${(fact.cuota_garantia_numero || '1').toString().split(' de ')[0]}`,
+          fact.id
+        ))
+      }
+    }
+  }
+
+  return filasPreview
+}
+
+/**
+ * Líneas del Preview Facturación de otra semana ya generada (guardada en la base), para el
+ * Exportar de varias semanas. null si esa semana no tiene facturación en la sede.
+ */
+async function cargarFilasSiFacturaDeSemana(
+  semana: number,
+  anio: number,
+  sedeId: string | null,
+  ivaConceptoMap: Map<string, number>,
+): Promise<FacturacionPreviewRow[] | null> {
+  let qPeriodo = (supabase.from('periodos_facturacion') as any)
+    .select('id, fecha_fin')
+    .eq('semana', semana)
+    .eq('anio', anio)
+  if (sedeId) qPeriodo = qPeriodo.eq('sede_id', sedeId)
+  const { data: periodos, error: errPeriodo } = await qPeriodo.limit(1)
+  if (errPeriodo) throw errPeriodo
+  const per = (periodos || [])[0] as { id: string; fecha_fin: string } | undefined
+  if (!per) return null
+
+  const { data: factsData, error: errFacts } = await (supabase.from('facturacion_conductores') as any)
+    .select('*')
+    .eq('periodo_id', per.id)
+  if (errFacts) throw errFacts
+  const facts = ((factsData || []) as FacturacionConductor[])
+    .sort((a, b) => (a.conductor_nombre || '').localeCompare(b.conductor_nombre || ''))
+  if (facts.length === 0) return null
+
+  // Grupo de flota por la patente (para el filtro de grupo del preview)
+  const patentes = [...new Set(facts.map(f => f.vehiculo_patente).filter(Boolean))]
+  if (patentes.length > 0) {
+    const { data: vehiculos } = await (supabase.from('vehiculos') as any)
+      .select('patente, grupo_flota')
+      .in('patente', patentes)
+    const grupoPorPatente = new Map(((vehiculos || []) as Array<{ patente: string; grupo_flota: string | null }>)
+      .map(v => [v.patente, v.grupo_flota]))
+    for (const f of facts) {
+      if (f.vehiculo_patente && grupoPorPatente.has(f.vehiculo_patente)) {
+        f.grupo_flota = grupoPorPatente.get(f.vehiculo_patente) || null
+      }
+    }
+  }
+
+  // Líneas de detalle de la semana (de a 1000)
+  const detalles: any[] = []
+  for (let desde = 0; ; desde += 1000) {
+    const { data, error } = await supabase
+      .from('facturacion_detalle')
+      .select(`
+        *,
+        facturacion_conductores!inner(
+          id, conductor_id, conductor_nombre, conductor_dni, conductor_cuit,
+          vehiculo_patente, tipo_alquiler, periodo_id, turnos_cobrados
+        )
+      `)
+      .eq('facturacion_conductores.periodo_id', per.id)
+      .order('id')
+      .range(desde, desde + 999)
+    if (error) throw error
+    detalles.push(...(data || []))
+    if (!data || data.length < 1000) break
+  }
+
+  // Email y monotributo de los conductores de la sede
+  const dnis = [...new Set(facts.map(f => f.conductor_dni).filter(Boolean))]
+  let qConductores = supabase.from('conductores').select('numero_dni, email, monotributo').in('numero_dni', dnis)
+  if (sedeId) qConductores = qConductores.eq('sede_id', sedeId)
+  const { data: conductoresData } = await qConductores
+  const emailMap = new Map((conductoresData || []).map((c: any) => [normalizeDni(c.numero_dni), c.email]))
+  const monotributoMap = new Map((conductoresData || []).map((c: any) => [normalizeDni(c.numero_dni), c.monotributo === true]))
+
+  return armarFilasSiFactura({
+    facts,
+    detalles,
+    fechaFin: per.fecha_fin,
+    emailMap,
+    monotributoMap,
+    ivaConceptoMap,
+    conductoresConSaldosPendientes: new Set(),
+  })
+}
+
 export function ReporteFacturacionTab() {
   const { profile } = useAuth()
   const { isAdmin } = usePermissions()
@@ -8249,214 +8560,15 @@ export function ReporteFacturacionTab() {
       // Crear Set de conductores con saldos pendientes para marcarlos en el preview
       const conductoresConSaldosPendientes = new Set(pendientes.map(p => p.conductorId))
 
-      // Fechas del período
-      const fechaEmision = parseISO(per.fecha_fin)
-      const fechaVencimiento = addWeeks(parseISO(per.fecha_fin), 1)
-      // Map de IVA por código de concepto (desde tabla conceptos_nomina)
-      const ivaConceptoMap = new Map<string, number>(
-        conceptosNomina.map(c => [c.codigo, c.iva_porcentaje || 0])
-      )
-
-      // Función para crear fila SiFactura (para preview)
-      const crearFilaPreview = (
-        numero: number,
-        fact: FacturacionConductor,
-        total: number,
-        codigoProducto: string,
-        descripcionAdicional: string,
-        facturacionId?: string,
-        detalleId?: string
-      ): FacturacionPreviewRow => {
-        // Redondear total a 2 decimales para evitar errores de punto flotante
-        total = Math.round(total * 100) / 100
-
-        // Tipo de factura: A solo con monotributo y CUIT completo (ver utils/tipoFactura)
-        const tieneCuit = esFacturaA(fact.conductor_cuit, monotributoMap.get(normalizeDni(fact.conductor_dni)))
-        const tipoFactura = tieneCuit ? 'FACTURA_A' : 'FACTURA_B'
-        const condicionIva = tieneCuit ? 'RESPONSABLE_INSCRIPTO' : 'CONSUMIDOR_FINAL'
-        const email = emailMap.get(normalizeDni(fact.conductor_dni)) || ''
-
-        // NUMERO CUIL = DNI, NUMERO DNI = CUIT
-        const numeroCuil = fact.conductor_dni || ''
-        const numeroDni = fact.conductor_cuit || ''
-
-        // Determinar IVA según concepto (desde tabla conceptos_nomina)
-        const ivaPctConcepto = ivaConceptoMap.get(codigoProducto) || 0
-        const tieneIva = ivaPctConcepto > 0
-
-        let netoGravado = 0
-        let ivaAmount = 0
-        let exento = 0
-        let ivaPorcentaje = 'IVA_EXENTO'
-
-        if (tieneIva) {
-          netoGravado = Math.round((total / (1 + ivaPctConcepto / 100)) * 100) / 100
-          ivaAmount = Math.round((total - netoGravado) * 100) / 100
-          ivaPorcentaje = `IVA_${ivaPctConcepto}`
-        } else {
-          exento = total
-        }
-
-        // Validaciones
-        let tieneError = false
-        let errorMsg = ''
-        if (!numeroCuil && !numeroDni) {
-          tieneError = true
-          errorMsg = 'Sin DNI ni CUIT'
-        }
-
-        return {
-          numero,
-          fechaEmision,
-          fechaVencimiento,
-          puntoVenta: 5,
-          tipoFactura,
-          tipoDocumento: tieneCuit ? 'CUIT' : 'DNI',
-          numeroCuil,
-          numeroDni,
-          total,
-          cobrado: 0,
-          condicionIva,
-          condicionVenta: 'CTA_CTE',
-          razonSocial: fact.conductor_nombre,
-          domicilio: '',
-          codigoProducto,
-          descripcionAdicional,
-          email,
-          nota: '',
-          moneda: 'PES',
-          tipoCambio: 1,
-          netoGravado,
-          ivaAmount,
-          exento,
-          totalRepetido: total,
-          ivaPorcentaje,
-          generarAsiento: 'SI',
-          cuentaDebito: 4500007,
-          cuentaCredito: 0,
-          referencia: 'ND',
-          check: '',
-          conductorId: fact.conductor_id,
-          tieneError,
-          errorMsg,
-          facturacionId,
-          detalleId,
-          tieneSaldosPendientes: conductoresConSaldosPendientes.has(fact.conductor_id),
-          grupoFlota: fact.grupo_flota || null
-        }
-      }
-
-      // Generar filas para preview
-      const filasPreview: FacturacionPreviewRow[] = []
-      let numeroFactura = 1
-
-      // Agrupar detalles por facturacion_id — O(n) en vez de O(n×m) en el loop
-      const detallesPorFacturacion = new Map<string, any[]>()
-      ;(detallesTyped as any[]).forEach((d: any) => {
-        const id = d.facturacion_conductores?.id
-        if (!id) return
-        const arr = detallesPorFacturacion.get(id) || []
-        arr.push(d)
-        detallesPorFacturacion.set(id, arr)
+      const filasPreview = armarFilasSiFactura({
+        facts: baseFacts,
+        detalles: detallesTyped,
+        fechaFin: per.fecha_fin,
+        emailMap,
+        monotributoMap,
+        ivaConceptoMap: new Map<string, number>(conceptosNomina.map(c => [c.codigo, c.iva_porcentaje || 0])),
+        conductoresConSaldosPendientes,
       })
-
-      // Procesar cada facturación
-      for (const fact of baseFacts) {
-        const detallesConductor = detallesPorFacturacion.get(fact.id) || []
-
-        if (detallesConductor.length > 0) {
-          for (const det of detallesConductor) {
-            if (det.total <= 0) continue
-
-            // Promociones: en SiFactura van como descuento (P004, el producto que conoce el
-            // sistema de facturación) con el código de la promoción en la descripción.
-            // El pago diario de la licencia B1 no va: es un pago del conductor, no un descuento.
-            if (det.referencia_tipo === REFERENCIA_PROMOCION) {
-              if (esPagoPromocionB1(det.descripcion)) continue
-              const filaPromo = crearFilaPreview(
-                numeroFactura++,
-                fact,
-                det.total,
-                'P004',
-                textoLineaPromocion(det.concepto_codigo, det.concepto_descripcion || ''),
-                fact.id,
-                det.id
-              )
-              // El 10% del alquiler se proyecta junto con el alquiler (Proyectado ON)
-              if (leerCalculoPromocion(det.descripcion)?.tipo === 'alquiler') filaPromo.promoAlquiler = true
-              filasPreview.push(filaPromo)
-              continue
-            }
-
-            let descripcionAdicional = ''
-            if (det.concepto_codigo === 'P001') {
-              descripcionAdicional = 'Alquiler Turno Diurno'
-            } else if (det.concepto_codigo === 'P002') {
-              descripcionAdicional = 'Alquiler a Cargo'
-            } else if (det.concepto_codigo === 'P013') {
-              descripcionAdicional = 'Alquiler Turno Nocturno'
-            } else if (det.concepto_codigo === 'P014') {
-              descripcionAdicional = 'Alquiler Turno Diurno Sin GNC'
-            } else if (det.concepto_codigo === 'P015') {
-              descripcionAdicional = 'Alquiler Turno Nocturno Sin GNC'
-            } else if (det.concepto_codigo === 'P016') {
-              descripcionAdicional = 'Alquiler a Cargo Sin GNC'
-            } else if (det.concepto_codigo === 'P003') {
-              descripcionAdicional = `Cuota de Garantía ${(fact.cuota_garantia_numero || '1').toString().split(' de ')[0]}`
-            } else if (det.concepto_codigo === 'P005') {
-              descripcionAdicional = 'Peajes'
-            } else if (det.concepto_codigo === 'P006') {
-              descripcionAdicional = det.concepto_descripcion || 'Exceso de Kilometraje'
-            } else if (det.concepto_codigo === 'P007') {
-              descripcionAdicional = det.concepto_descripcion || 'Penalidades'
-            } else if (det.concepto_codigo === 'P004') {
-              descripcionAdicional = det.concepto_descripcion || 'Descuento a Favor'
-            } else if (det.concepto_descripcion) {
-              descripcionAdicional = det.concepto_descripcion
-            }
-
-            filasPreview.push(crearFilaPreview(
-              numeroFactura++,
-              fact,
-              det.total,
-              det.concepto_codigo,
-              descripcionAdicional,
-              fact.id,
-              det.id
-            ))
-          }
-        } else {
-          // Sin detalles, crear filas basadas en subtotales (sin IDs de detalle)
-          if (fact.subtotal_alquiler > 0) {
-            const tieneGncFallback = fact.tiene_gnc !== false
-            const codigoAlquiler = fact.tipo_alquiler === 'CARGO'
-              ? (tieneGncFallback ? 'P002' : 'P016')
-              : (tieneGncFallback ? 'P001' : 'P014')
-            const descAlquiler = fact.tipo_alquiler === 'CARGO'
-              ? (tieneGncFallback ? 'Alquiler a Cargo' : 'Alquiler a Cargo Sin GNC')
-              : (tieneGncFallback ? 'Alquiler Turno Diurno' : 'Alquiler Turno Diurno Sin GNC')
-            filasPreview.push(crearFilaPreview(
-              numeroFactura++,
-              fact,
-              fact.subtotal_alquiler,
-              codigoAlquiler,
-              descAlquiler,
-              fact.id
-            ))
-          }
-
-          if (fact.subtotal_garantia > 0) {
-            filasPreview.push(crearFilaPreview(
-              numeroFactura++,
-              fact,
-              fact.subtotal_garantia,
-              'P003',
-              `Cuota de Garantía ${(fact.cuota_garantia_numero || '1').toString().split(' de ')[0]}`,
-              fact.id
-            ))
-          }
-        }
-      }
 
       if (filasPreview.length === 0) {
         Alerta.fire('Sin datos', 'No hay conceptos para exportar a SiFactura', 'warning')
@@ -8475,13 +8587,154 @@ export function ReporteFacturacionTab() {
   }
 
   // Exportar a Excel Facturación (desde el preview)
-  async function exportarSiFacturaExcel(filteredRows?: FacturacionPreviewRow[]) {
+  async function exportarSiFacturaExcel(
+    filteredRows?: FacturacionPreviewRow[],
+    filtroFila?: (row: FacturacionPreviewRow) => boolean,
+  ) {
     const XLSX = await import('xlsx')
-    const dataToExport = filteredRows && filteredRows.length > 0 ? filteredRows : siFacturaPreviewData
-    if (dataToExport.length === 0) return
+    const filasSemanaVista = filteredRows && filteredRows.length > 0 ? filteredRows : siFacturaPreviewData
+    if (filasSemanaVista.length === 0) return
+
+    // Semana que se está viendo + semanas generadas de la sede, para el consolidado
+    const semanaVista = periodo ? periodo.semana : getISOWeek(semanaActual.inicio)
+    const anioVista = periodo ? periodo.anio : getISOWeekYear(semanaActual.inicio)
+    const sedeExport = periodo?.sede_id || sedeActualId || sedeUsuario?.id || null
+    const claveSemana = (s: number, a: number) => a * 100 + s
+    type OpcionSemana = { semana: number; anio: number; inicio: string; fin: string; estado: string }
+    const opciones = new Map<number, OpcionSemana>()
+    {
+      let q = (supabase.from('periodos_facturacion') as any)
+        .select('semana, anio, fecha_inicio, fecha_fin, estado')
+        .order('fecha_inicio', { ascending: false })
+      if (sedeExport) q = q.eq('sede_id', sedeExport)
+      const { data: periodosSede } = await q
+      for (const p of (periodosSede || []) as OpcionSemana[]) {
+        opciones.set(claveSemana(p.semana, p.anio), {
+          semana: p.semana, anio: p.anio, inicio: (p as any).fecha_inicio, fin: (p as any).fecha_fin, estado: p.estado,
+        })
+      }
+      opciones.set(claveSemana(semanaVista, anioVista), {
+        semana: semanaVista,
+        anio: anioVista,
+        inicio: periodo?.fecha_inicio || format(semanaActual.inicio, 'yyyy-MM-dd'),
+        fin: periodo?.fecha_fin || format(semanaActual.fin, 'yyyy-MM-dd'),
+        estado: periodo?.estado || 'abierto',
+      })
+    }
+    // De la más vieja a la más nueva: así quedan en el Excel, de arriba hacia abajo
+    const listaSemanas = [...opciones.entries()].sort((x, y) => x[0] - y[0])
+
+    // Tope por descarga: cada semana es una consulta más, así no se hace eterna
+    const MAX_SEMANAS_EXPORT = 5
+    let elegidas = [claveSemana(semanaVista, anioVista)]
+    if (listaSemanas.length > 1) {
+      const fmtDia = (f: string) => format(parseISO(f), 'dd/MM')
+      const anios = [...new Set(listaSemanas.map(([, o]) => o.anio))].sort((x, y) => y - x)
+      const items = listaSemanas.map(([clave, o]) => `
+        <label data-anio="${o.anio}" style="display:${o.anio === anioVista ? 'flex' : 'none'};align-items:center;gap:10px;padding:7px 10px;border-radius:6px;cursor:pointer;font-size:13px;">
+          <input type="checkbox" class="exp-semana" value="${clave}" ${clave === claveSemana(semanaVista, anioVista) ? 'checked' : ''} style="accent-color:#ff0033;width:15px;height:15px;">
+          <span style="font-weight:600;min-width:44px;">S${o.semana}</span>
+          <span style="color:#6B7280;">${fmtDia(o.inicio)} al ${fmtDia(o.fin)}/${o.anio}</span>
+          <span style="margin-left:auto;font-size:11px;color:${o.estado === 'cerrado' ? '#6B7280' : '#16a34a'};">${o.estado === 'cerrado' ? 'Cerrada' : 'Abierta'}</span>
+        </label>`).join('')
+      const r = await Alerta.fire({
+        title: 'Exportar facturación',
+        html: `<div style="text-align:left;">
+          <p style="margin:0 0 8px 0;font-size:12px;color:#6B7280;">Elegí hasta ${MAX_SEMANAS_EXPORT} semanas. Van en un solo Excel, una debajo de la otra, de la más vieja a la más nueva.</p>
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+            <label for="exp-anio" style="font-size:12px;color:#374151;font-weight:500;">Año</label>
+            <select id="exp-anio" style="padding:5px 8px;border:1px solid #D1D5DB;border-radius:6px;font-size:13px;">
+              ${anios.map(a => `<option value="${a}" ${a === anioVista ? 'selected' : ''}>${a}</option>`).join('')}
+            </select>
+            <span id="exp-elegidas" style="margin-left:auto;font-size:12px;color:#6B7280;"></span>
+          </div>
+          <div class="exp-semanas" style="max-height:320px;overflow-y:auto;border:1px solid #E5E7EB;border-radius:8px;padding:4px;">${items}</div>
+        </div>`,
+        showCancelButton: true,
+        confirmButtonText: 'Descargar',
+        cancelButtonText: 'Cancelar',
+        confirmButtonColor: '#ff0033',
+        width: 420,
+        didOpen: () => {
+          const popup = Alerta.getPopup()
+          if (!popup) return
+          // Lo elegido (también de otros años) se ve arriba a la derecha; con el tope
+          // alcanzado, el resto queda deshabilitado
+          const contar = () => {
+            const tildadas = [...popup.querySelectorAll<HTMLInputElement>('input.exp-semana:checked')]
+            const lleno = tildadas.length >= MAX_SEMANAS_EXPORT
+            popup.querySelectorAll<HTMLInputElement>('input.exp-semana').forEach(el => {
+              el.disabled = lleno && !el.checked
+              const label = el.closest('label')
+              if (label) { label.style.opacity = el.disabled ? '0.45' : '1'; label.style.cursor = el.disabled ? 'not-allowed' : 'pointer' }
+            })
+            const marcadas = tildadas
+              .map(el => Number(el.value))
+              .sort((x, y) => x - y)
+              .map(c => `S${c % 100}${Math.floor(c / 100) !== anioVista ? `/${Math.floor(c / 100)}` : ''}`)
+            const etiqueta = popup.querySelector<HTMLElement>('#exp-elegidas')
+            if (etiqueta) {
+              etiqueta.textContent = marcadas.length
+                ? `${marcadas.length}/${MAX_SEMANAS_EXPORT}: ${marcadas.join(', ')}`
+                : 'Ninguna elegida'
+            }
+          }
+          popup.querySelectorAll('input.exp-semana').forEach(el => el.addEventListener('change', contar))
+          popup.querySelector<HTMLSelectElement>('#exp-anio')?.addEventListener('change', (e) => {
+            const anio = (e.target as HTMLSelectElement).value
+            popup.querySelectorAll<HTMLElement>('label[data-anio]').forEach(l => {
+              l.style.display = l.dataset.anio === anio ? 'flex' : 'none'
+            })
+          })
+          contar()
+          // Que se vea la semana que se está viendo (ya marcada)
+          popup.querySelector<HTMLElement>('input.exp-semana:checked')
+            ?.closest('label')?.scrollIntoView({ block: 'nearest' })
+        },
+        preConfirm: () => {
+          const marcadas = [...(Alerta.getPopup()?.querySelectorAll<HTMLInputElement>('input.exp-semana:checked') || [])]
+            .map(el => Number(el.value))
+          if (marcadas.length === 0) {
+            Alerta.showValidationMessage('Elegí al menos una semana')
+            return false
+          }
+          if (marcadas.length > MAX_SEMANAS_EXPORT) {
+            Alerta.showValidationMessage(`Máximo ${MAX_SEMANAS_EXPORT} semanas por descarga`)
+            return false
+          }
+          return marcadas
+        },
+      })
+      if (!r.isConfirmed || !Array.isArray(r.value)) return
+      elegidas = (r.value as number[]).sort((x, y) => x - y)
+    }
 
     setExportingSiFactura(true)
     try {
+      // Filas de cada semana elegida, en orden. La semana que se está viendo va tal cual
+      // (con lo editado y los filtros); las otras se arman desde la base con los mismos filtros.
+      const ivaConceptoMap = new Map<string, number>(conceptosNomina.map(c => [c.codigo, c.iva_porcentaje || 0]))
+      const sinFacturacion: string[] = []
+      const dataToExport: FacturacionPreviewRow[] = []
+      for (const clave of elegidas) {
+        const o = opciones.get(clave)
+        if (!o) continue
+        if (clave === claveSemana(semanaVista, anioVista)) {
+          dataToExport.push(...filasSemanaVista)
+          continue
+        }
+        const filas = await cargarFilasSiFacturaDeSemana(o.semana, o.anio, sedeExport, ivaConceptoMap)
+        if (!filas || filas.length === 0) {
+          sinFacturacion.push(`S${o.semana}`)
+          continue
+        }
+        dataToExport.push(...(filtroFila ? filas.filter(filtroFila) : filas))
+      }
+      if (dataToExport.length === 0) {
+        showWarning('Sin datos', 'Las semanas elegidas no tienen líneas para exportar')
+        return
+      }
+      // Cada semana va tal cual saldría sola (con su numeración), una debajo de la otra
       const wb = XLSX.utils.book_new()
 
       // Headers SiFactura (sin descripciones)
@@ -8567,13 +8820,19 @@ export function ReporteFacturacionTab() {
 
       XLSX.utils.book_append_sheet(wb, ws, 'Encabezado ')
 
-      // Usar período si existe, sino semanaActual
-      const semanaNum = periodo ? periodo.semana : getISOWeek(semanaActual.inicio)
-      const anioNum = periodo ? periodo.anio : getISOWeekYear(semanaActual.inicio)
-      const nombreArchivo = `Facturacion_Semana${semanaNum}_${anioNum}.xlsx`
+      const primera = opciones.get(elegidas[0])!
+      const ultima = opciones.get(elegidas[elegidas.length - 1])!
+      const nombreArchivo = elegidas.length === 1
+        ? `Facturacion_Semana${primera.semana}_${primera.anio}.xlsx`
+        : primera.anio === ultima.anio
+          ? `Facturacion_S${primera.semana}-S${ultima.semana}_${primera.anio}.xlsx`
+          : `Facturacion_S${primera.semana}_${primera.anio}-S${ultima.semana}_${ultima.anio}.xlsx`
       XLSX.writeFile(wb, nombreArchivo)
 
       showSuccess('Facturación Exportada', `Se descargó: ${nombreArchivo} (${filasExport.length} líneas)`)
+      if (sinFacturacion.length > 0) {
+        showWarning('Semanas sin facturación', `${sinFacturacion.join(', ')} no tiene facturación generada en esta sede y no se incluyó`)
+      }
     } catch (errorCapturado) {
       console.error('[Facturación] No se pudo exportar el reporte de facturación:', errorCapturado)
       showError('Error', 'No se pudo exportar el reporte de facturación')

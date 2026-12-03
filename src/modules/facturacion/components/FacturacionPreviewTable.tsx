@@ -134,7 +134,8 @@ interface FacturacionPreviewTableProps {
   conceptosPendientes?: ConceptoPendiente[]
   onEnlazarConcepto?: (pendiente: ConceptoPendiente, codigoProducto: string) => Promise<boolean>
   onClose: () => void
-  onExport: (filteredRows: FacturacionPreviewRow[]) => void
+  // filtro: los filtros de la pantalla, para aplicarlos también a otras semanas del consolidado
+  onExport: (filteredRows: FacturacionPreviewRow[], filtro: (row: FacturacionPreviewRow) => boolean) => void
   exporting: boolean
   onSync?: (data: FacturacionPreviewRow[]) => Promise<boolean>
   // Mapa conductor_id → alquiler proyectado hasta el fin de semana
@@ -191,28 +192,28 @@ export function FacturacionPreviewTable({
   }, [data])
 
   // Filtrar datos
-  const filteredData = useMemo(() => {
-    return data.filter(row => {
-      if (searchTerm) {
-        const search = searchTerm.toLowerCase()
-        if (!row.razonSocial.toLowerCase().includes(search) &&
-            !row.numeroCuil.includes(search) &&
-            !row.numeroDni.includes(search)) {
-          return false
-        }
-      }
-      if (filtroProducto !== 'todos' && row.codigoProducto !== filtroProducto) {
+  const pasaFiltros = useCallback((row: FacturacionPreviewRow) => {
+    if (searchTerm) {
+      const search = searchTerm.toLowerCase()
+      if (!row.razonSocial.toLowerCase().includes(search) &&
+          !row.numeroCuil.includes(search) &&
+          !row.numeroDni.includes(search)) {
         return false
       }
-      if (filtroTipoFactura !== 'todos' && row.tipoFactura !== filtroTipoFactura) {
-        return false
-      }
-      if (filtroGrupoFlota !== 'todos' && (row.grupoFlota || '') !== filtroGrupoFlota) {
-        return false
-      }
-      return true
-    })
-  }, [data, searchTerm, filtroProducto, filtroTipoFactura, filtroGrupoFlota])
+    }
+    if (filtroProducto !== 'todos' && row.codigoProducto !== filtroProducto) {
+      return false
+    }
+    if (filtroTipoFactura !== 'todos' && row.tipoFactura !== filtroTipoFactura) {
+      return false
+    }
+    if (filtroGrupoFlota !== 'todos' && (row.grupoFlota || '') !== filtroGrupoFlota) {
+      return false
+    }
+    return true
+  }, [searchTerm, filtroProducto, filtroTipoFactura, filtroGrupoFlota])
+
+  const filteredData = useMemo(() => data.filter(pasaFiltros), [data, pasaFiltros])
 
   // Map O(1) para lookup de índice real en data (evita .findIndex() O(n) por fila en render)
   const dataIndexMap = useMemo(() => {
@@ -939,7 +940,7 @@ export function FacturacionPreviewTable({
           )}
           <button
             className="fact-preview-btn primary"
-            onClick={() => onExport(filteredData.filter(r => !r.isDeleted))}
+            onClick={() => onExport(filteredData.filter(r => !r.isDeleted), pasaFiltros)}
             disabled={exporting || syncing}
           >
             {exporting ? <Loader2 size={14} className="spinning" /> : <Download size={14} />}
