@@ -32,6 +32,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [mustChangePassword, setMustChangePassword] = useState(false)
   const initRef = useRef(false)
   const signingOutRef = useRef(false)
+  // Usuario cuyo perfil ya está cargado (ver SIGNED_IN)
+  const perfilCargadoDeRef = useRef<string | null>(null)
 
   useEffect(() => {
     // Función para inicializar la sesión
@@ -88,7 +90,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (newSession) {
             setSession(newSession)
             setUser(newSession.user)
-            loadProfile(newSession.user)
+            // supabase-js repite SIGNED_IN cada vez que la pestaña vuelve a estar visible.
+            // Releer el perfil daba un objeto nuevo y, en cadena, sedes y aplicarFiltroSede
+            // nuevos: los módulos (DiDi, Leads...) se recargaban solos. Si es el mismo
+            // usuario y ya tiene perfil, no se relee (para eso está refreshProfile).
+            if (perfilCargadoDeRef.current !== newSession.user.id) loadProfile(newSession.user)
           }
           break
 
@@ -118,6 +124,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             setSession(null)
             setUser(null)
             setProfile(null)
+            perfilCargadoDeRef.current = null
           }
           setLoading(false)
           break
@@ -162,6 +169,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setUser(null)
         }
         setProfile(null)
+        perfilCargadoDeRef.current = null
         return
       }
       if ((data as UserWithRole).is_active === false) {
@@ -172,9 +180,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setSession(null)
         setUser(null)
         setProfile(null)
+        perfilCargadoDeRef.current = null
         return
       }
       setProfile(data as UserWithRole)
+      perfilCargadoDeRef.current = authUser.id
       setMustChangePassword((data as any).must_change_password === true)
     } catch {
       // silently ignored
@@ -237,6 +247,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSession(null)
       setUser(null)
       setProfile(null)
+      perfilCargadoDeRef.current = null
       setMustChangePassword(false)
       setLoading(false)
       signingOutRef.current = false

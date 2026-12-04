@@ -6,6 +6,8 @@
 //     ("Pago Cabify S44/2026" se ve en la S45), con monto > 0.
 //   - Los pagos manuales registrados dentro de la semana N cuya referencia nombra la
 //     app ("Pago en efectivo | Ingreso por DiDi").
+//   - DiDi también si el conductor tiene viajes en DiDi en la semana N (didi_historico,
+//     lo que muestra Integraciones > DiDi), aunque no se le haya cargado el pago (2026-12-04).
 
 import { supabase } from '../lib/supabase'
 import { semanaISO, sumarSemanasISO } from '../utils/semanaISO'
@@ -117,6 +119,8 @@ export async function cargarAppsPagoSemana(
   const lunes = inicioSemana.slice(0, 10)
   const inicio = new Date(`${lunes}T00:00:00-03:00`)
   const fin = new Date(inicio.getTime() + 7 * 86_400_000 - 1)
+  // Domingo de la semana N ("YYYY-MM-DD"), para las fechas de didi_historico
+  const domingo = new Date(inicio.getTime() + 6 * 86_400_000 + 3 * 3_600_000).toISOString().slice(0, 10)
   const { semana, anio } = semanaISO(lunes)
   const previa = sumarSemanasISO(semana, anio, -1)
   const refsCierrePrevio = [`Pago Cabify S${previa.semana}/${previa.anio}`, `Pago DiDi S${previa.semana}/${previa.anio}`]
@@ -170,6 +174,21 @@ export async function cargarAppsPagoSemana(
       const { data, error } = await q
       if (error) throw error
       for (const m of data || []) marcar(m.conductor_id, m.referencia)
+      if (!data || data.length < PAGINA) break
+    }
+    for (let desde = 0; ; desde += PAGINA) {
+      let q = (supabase.from('didi_historico') as any)
+        .select('conductor_id')
+        .not('conductor_id', 'is', null)
+        .gte('fecha', lunes)
+        .lte('fecha', domingo)
+        .or('viajes_finalizados.gt.0,viajes_pagados.gt.0')
+        .order('id')
+        .range(desde, desde + PAGINA - 1)
+      if (ids) q = q.in('conductor_id', ids)
+      const { data, error } = await q
+      if (error) throw error
+      for (const d of data || []) marcar(d.conductor_id, 'didi')
       if (!data || data.length < PAGINA) break
     }
   }
