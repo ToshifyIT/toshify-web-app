@@ -402,6 +402,22 @@ function rangoUltimoMesART(): { desde: string; hasta: string } {
   return { desde, hasta }
 }
 
+/** Clave del rango de creación que se descargó (para el caché). Sin rango = todo el histórico. */
+function claveRango(desde: string | null, hasta: string | null): string {
+  return `${desde || ''}|${hasta || ''}`
+}
+
+/** «2026-12-04» (día ART) → inicio de ese día en ART, como timestamp para filtrar created_at. */
+function inicioDiaART(dia: string): string {
+  return `${dia}T00:00:00-03:00`
+}
+
+/** «2026-12-04» → «2026-12-05». */
+function diaSiguiente(dia: string): string {
+  const [a, m, d] = dia.split('-').map(Number)
+  return new Date(Date.UTC(a, m - 1, d + 1)).toISOString().slice(0, 10)
+}
+
 /** Tarjeta "Aptos": solo los que pasaron la inducción (entrevista). */
 function esAptoInduccion(l: Lead): boolean {
   return l.estado_de_lead === 'Apto Inducción' || l.estado_de_lead === 'Apto Induccion'
@@ -768,6 +784,8 @@ function motivoDescarteVisible(l: Lead): string {
 type CatalogoItem = { id: string; codigo: string; descripcion: string }
 type LeadsCache = {
   sedeKey: string
+  /** Rango de creación descargado (claveRango): con otro rango hay que volver a pedir. */
+  rango: string
   leads: Lead[]
   categoriasLicencia: CatalogoItem[]
   estadosLicencia: CatalogoItem[]
@@ -819,7 +837,10 @@ export function LeadsModule() {
   // Nombre del conductor embajador para la columna Embajador
   const { nombrePorId: embajadorPorId } = useConductoresEmbajador()
   const sedeKey = verTodas ? 'all' : (sedeActualId || 'none')
-  const cacheHit = leadsCache?.sedeKey === sedeKey ? leadsCache : null
+  // Al entrar el filtro de creación arranca en el último mes: el caché sirve si es de ese rango
+  const cacheHit = leadsCache?.sedeKey === sedeKey
+    && leadsCache.rango === claveRango(rangoUltimoMesART().desde, rangoUltimoMesART().hasta)
+    ? leadsCache : null
   const canCreate = canCreateInMenu('leads')
   const canEdit = canEditInMenu('leads')
   const canDelete = canDeleteInMenu('leads')
@@ -840,6 +861,7 @@ export function LeadsModule() {
   const [loading, setLoading] = useState(() => !cacheHit)
   const [error, setError] = useState('')
   const retryRef = useRef(false)
+  const cargaRef = useRef(0)
 
   // Modales
   const [showCreateModal, setShowCreateModal] = useState(false)
@@ -1057,8 +1079,11 @@ export function LeadsModule() {
 
   // ---------- DATA LOADING ----------
   const loadLeads = useCallback(async () => {
-    // Silent refresh si ya hay datos cacheados para esta sede; sino, mostrar overlay.
-    const silent = leadsCache?.sedeKey === sedeKey
+    // Silent refresh si ya hay datos cacheados para esta sede y rango; sino, mostrar overlay.
+    const rango = claveRango(creacionDesde, creacionHasta)
+    const silent = leadsCache?.sedeKey === sedeKey && leadsCache.rango === rango
+    // Si se cambia el rango mientras carga, la respuesta vieja se descarta
+    const idCarga = ++cargaRef.current
     if (!silent) setLoading(true)
     setError('')
     try {
@@ -1068,15 +1093,20 @@ export function LeadsModule() {
       // Mismo orden que antes (creación desc); `id` desempata para paginar estable.
       // Filtro por sede usando la FK sede_id (UUID), igual que el resto del sistema.
       // aplicarFiltroSede respeta el modo "Todas las sedes" para usuarios admin.
-      const pedirLeads = (desde: number, hasta: number, contar: boolean) =>
-        aplicarFiltroSede(
-          (supabase.from('leads') as any)
-            .select(COLUMNAS_LISTA, contar ? { count: 'exact' } : undefined)
-            .or('proceso.is.null,proceso.not.in.(Convertido,Reingreso,"Ya era conductor")')
-            .order('created_at', { ascending: false })
-            .order('id', { ascending: true }),
+      // Solo el rango del filtro de Creación (2026-12-04): antes se bajaban los ~14.500
+      // leads (~19 MB) y recién después se filtraba, y con internet lenta se cortaba
+      // por timeout. Sin rango (chip quitado / "Limpiar todos") se baja todo, como antes.
+      const pedirLeads = (desde: number, hasta: number, contar: boolean) => {
+        let q = (supabase.from('leads') as any)
+          .select(COLUMNAS_LISTA, contar ? { count: 'exact' } : undefined)
+          .or('proceso.is.null,proceso.not.in.(Convertido,Reingreso,"Ya era conductor")')
+        if (creacionDesde) q = q.gte('created_at', inicioDiaART(creacionDesde))
+        if (creacionHasta) q = q.lt('created_at', inicioDiaART(diaSiguiente(creacionHasta)))
+        return aplicarFiltroSede(
+          q.order('created_at', { ascending: false }).order('id', { ascending: true }),
           'sede_id'
         ).range(desde, hasta)
+      }
 
       const [leadsRes, catRes, estLicRes, tipLicRes, nacRes, ecRes] = await Promise.all([
         traerTodasLasPaginas<Lead>(pedirLeads),
@@ -1086,6 +1116,7 @@ export function LeadsModule() {
         supabase.from('nacionalidades').select('id, codigo, descripcion').order('descripcion'),
         supabase.from('estados_civiles').select('id, codigo, descripcion').order('descripcion'),
       ])
+      if (idCarga !== cargaRef.current) return
       if (leadsRes.error) throw leadsRes.error
       const catData = catRes.data || []
       const estLicData = estLicRes.data || []
@@ -1130,6 +1161,7 @@ export function LeadsModule() {
       // Actualizar caché module-level para próximos remontes silenciosos del componente
       leadsCache = {
         sedeKey,
+        rango,
         leads: leadsConEstado,
         categoriasLicencia: catData,
         estadosLicencia: estLicData,
@@ -1172,6 +1204,7 @@ export function LeadsModule() {
       }
 
     } catch (err) {
+      if (idCarga !== cargaRef.current) return
       // Reintento automatico una vez
       if (!retryRef.current) {
         retryRef.current = true
@@ -1184,7 +1217,7 @@ export function LeadsModule() {
       const msg = err instanceof Error ? err.message : 'Error al cargar leads'
       setError(msg)
     } finally {
-      if (!retryRef.current) setLoading(false)
+      if (!retryRef.current && idCarga === cargaRef.current) setLoading(false)
     }
     // NO agregar `calcularEstadoLead` a estas deps aunque lo pida la regla:
     // es una function declarada dentro del componente, asi que cambia de
@@ -1194,7 +1227,7 @@ export function LeadsModule() {
     // que sacar calcularEstadoLead fuera del componente o envolverlo en
     // useCallback; mientras tanto, se silencia a proposito.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [aplicarFiltroSede, sedeKey])
+  }, [aplicarFiltroSede, sedeKey, creacionDesde, creacionHasta])
 
   useEffect(() => { loadLeads() }, [loadLeads])
 
@@ -2084,7 +2117,7 @@ export function LeadsModule() {
   const editarDesdeUrlRef = useRef(new URLSearchParams(window.location.search).get('editar'))
   useEffect(() => {
     const id = editarDesdeUrlRef.current
-    if (!id || leads.length === 0) return
+    if (!id || loading) return
     editarDesdeUrlRef.current = null
     const url = new URL(window.location.href)
     url.searchParams.delete('editar')
@@ -2094,10 +2127,26 @@ export function LeadsModule() {
       return
     }
     const lead = leads.find(l => l.id === id)
-    if (lead) handleOpenEdit(lead)
-    else showWarning('No se encontró el lead para editar')
+    if (lead) {
+      handleOpenEdit(lead)
+      return
+    }
+    // Fuera del rango de Creación descargado: se pide ese lead solo, con los mismos
+    // filtros de la lista (sede y proceso)
+    void (async () => {
+      const { data, error } = await aplicarFiltroSede(
+        (supabase.from('leads') as any)
+          .select(COLUMNAS_LISTA)
+          .or('proceso.is.null,proceso.not.in.(Convertido,Reingreso,"Ya era conductor")')
+          .eq('id', id),
+        'sede_id'
+      ).maybeSingle()
+      if (error) console.error('[Leads] No se pudo leer el lead para editar:', error)
+      if (data) handleOpenEdit(data as Lead)
+      else showWarning('No se encontró el lead para editar')
+    })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [leads])
+  }, [leads, loading])
 
   function handleOpenEdit(lead: Lead) {
     void conLeadCompleto(lead, completo => {
@@ -3443,7 +3492,22 @@ export function LeadsModule() {
                       if (MOSTRAR_LEADS_CERCA && parejasCalle?.procesados.has(row.original.id)) {
                         try {
                           const porId = new Map(leads.map(l => [l.id, l]))
-                          leadsCerca = (await cargarLeadsCercaPorCalle(row.original.id))
+                          const cerca = await cargarLeadsCercaPorCalle(row.original.id)
+                          // Los que quedan fuera del rango de Creación descargado se piden
+                          // aparte, con los mismos filtros de la lista (sede y proceso)
+                          const faltan = cerca.map(x => x.leadId).filter(id => !porId.has(id))
+                          if (faltan.length > 0) {
+                            const { data, error } = await aplicarFiltroSede(
+                              (supabase.from('leads') as any)
+                                .select('id, nombre_completo, zona, turno, estado_de_lead')
+                                .or('proceso.is.null,proceso.not.in.(Convertido,Reingreso,"Ya era conductor")')
+                                .in('id', faltan.slice(0, 100)),
+                              'sede_id'
+                            )
+                            if (error) throw error
+                            for (const l of (data || []) as Lead[]) porId.set(l.id, l)
+                          }
+                          leadsCerca = cerca
                             .map(x => ({ x, l: porId.get(x.leadId) }))
                             .filter(({ l }) => l && !ESTADOS_SIN_PAREJA.has(l.estado_de_lead || ''))
                             .map(({ x, l }) => ({
