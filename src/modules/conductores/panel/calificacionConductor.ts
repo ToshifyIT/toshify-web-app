@@ -5,7 +5,7 @@
 //
 //   · Pagos (30%): sin deuda = 1; si la garantía la cubre = 0,7; si no, baja según lo
 //     que queda sin cubrir.
-//   · Ingresos (20%): lo que generó en la semana (Cabify + pagos de DiDi + pagos en
+//   · Ingresos (20%): lo que generó en la semana (Cabify + DiDi + pagos en
 //     efectivo o por transferencia; 2026-11-19) contra lo que tenía que cubrir esa
 //     semana (alquiler + garantía o Toshipass). Cubrirlo 1,5 veces o más = 1.
 //     (Antes había dos factores, viajes e ingresos, que medían casi lo mismo.)
@@ -13,7 +13,8 @@
 //     y excesos de km cobrados (últimas 4). Cuenta el peor de los dos.
 //   · Multas (10%): sin multas = 1; las pagadas restan poco; las pendientes o en
 //     cuotas restan bastante.
-//   · Aprovechamiento del auto (10%): % de los km del GPS hechos con viaje asignado.
+//   · Aprovechamiento del auto (10%): % de los km del GPS hechos con viaje asignado
+//     (Cabify + DiDi desde el 2026-12-04).
 //     Pesa poco porque el GPS a veces atribuye los km al compañero de turno.
 //   · Antigüedad (5%): semanas desde su primera asignación.
 //   · Seguimiento (5%): cómo viene según la Bitácora de seguimiento (notas de cobranza y
@@ -190,10 +191,12 @@ function tramos(x: number, puntos: [number, number][]): number {
 
 function aprovechamiento(r: ConductorPanelRow): number | null {
   const geo = r.kmGeo
-  const asig = r.cabify?.kmAsignado
+  const kmCabify = r.cabify?.kmAsignado
+  const kmDidi = r.didi?.kmConViaje
   if (geo === null || geo === undefined || geo <= 0) return null
-  if (asig === null || asig === undefined) return null
-  return (asig / geo) * 100
+  // Km con viaje de Cabify + DiDi (2026-12-04). Sin dato de ninguna de las dos, no cuenta.
+  if ((kmCabify === null || kmCabify === undefined) && (kmDidi === null || kmDidi === undefined)) return null
+  return (((kmCabify ?? 0) + (kmDidi ?? 0)) / geo) * 100
 }
 
 function factorAprovechamiento(r: ConductorPanelRow): FactorCalificacion {
@@ -210,7 +213,7 @@ function factorAprovechamiento(r: ConductorPanelRow): FactorCalificacion {
     }
   }
   if (pct === null) {
-    return { ...base, puntaje: null, valor: 'Sin dato', explicacion: 'Falta el GPS de la semana o el cruce con Cabify.' }
+    return { ...base, puntaje: null, valor: 'Sin dato', explicacion: 'Falta el GPS de la semana o el cruce con Cabify o DiDi.' }
   }
   // 45% o más es excelente (el mejor de la flota ronda 47%); 35% es el umbral de alerta.
   const puntaje = tramos(pct, [[10, 0], [25, 0.4], [35, 0.7], [45, 1]])
@@ -277,9 +280,13 @@ function factorIngresos(
   otros: { didi: number; manual: number } | undefined,
 ): FactorCalificacion {
   const base = { clave: 'ingresos' as const, nombre: NOMBRES_FACTOR.ingresos, peso: PESOS.ingresos ?? 0 }
-  // Lo que generó en la semana: Cabify + lo que pagó por DiDi, en efectivo o por transferencia
+  // Lo que generó en la semana: Cabify + DiDi + lo que pagó en efectivo o por transferencia.
+  // DiDi (2026-12-04): la ganancia total de la semana si tiene viajes (igual que Cabify); si
+  // no, lo que pagó por DiDi (movimientos "Pago DiDi"), como antes. No se suman las dos: el
+  // pago por DiDi sale de esa misma ganancia.
   const cabify = Math.max(r.cabify?.gananciaTotal ?? 0, 0)
-  const didi = Math.max(otros?.didi ?? 0, 0)
+  const gananciaDidi = r.didi && r.didi.viajesFinalizados > 0 ? Math.max(r.didi.gananciaTotal, 0) : 0
+  const didi = gananciaDidi > 0 ? gananciaDidi : Math.max(otros?.didi ?? 0, 0)
   const manual = Math.max(otros?.manual ?? 0, 0)
   const g = cabify + didi + manual
   const partes = [
@@ -290,12 +297,12 @@ function factorIngresos(
   const origen = partes.length > 1 ? ` (${partes.join(' + ')})` : partes.length === 1 && cabify <= 0 ? ` (${partes[0]})` : ''
   // Con auto asignado y cruzado con Cabify, no generar nada en la semana es un dato
   // (cuenta como 0), no una falta de dato.
-  if (r.cabify && r.tieneAsignacion && g <= 0) {
+  if ((r.cabify || r.didi) && r.tieneAsignacion && g <= 0) {
     return {
       ...base,
       puntaje: 0,
       valor: '$ 0 en la semana',
-      explicacion: 'Tiene auto asignado pero no registra ingresos en Cabify ni pagos por DiDi, en efectivo o por transferencia esta semana.',
+      explicacion: 'Tiene auto asignado pero no registra ingresos en Cabify ni en DiDi, ni pagos en efectivo o por transferencia esta semana.',
     }
   }
   if (g <= 0) {
@@ -303,7 +310,7 @@ function factorIngresos(
       ...base,
       puntaje: null,
       valor: 'Sin dato',
-      explicacion: 'No tiene ingresos de Cabify (o no cruzó con Cabify) ni pagos por DiDi, en efectivo o por transferencia en la semana.',
+      explicacion: 'No tiene ingresos de Cabify ni de DiDi (o no cruzó con ninguna) ni pagos en efectivo o por transferencia en la semana.',
     }
   }
   // Contra todo lo que tenía que cubrir esa semana: la cuota (alquiler + garantía o
