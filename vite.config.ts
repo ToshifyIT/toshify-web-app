@@ -129,6 +129,36 @@ function cabifyHojaDevApi(): Plugin {
 }
 
 /**
+ * Monta /api/didi-correo (trae el Excel de retenciones del correo de DiDi) dentro del
+ * dev server. En producción la sirve server.js.
+ */
+function didiCorreoDevApi(): Plugin {
+  return {
+    name: 'toshify-didi-correo-dev-api',
+    apply: 'serve',
+    async configureServer(server) {
+      try {
+        const rutaModulo = path.resolve(server.config.root, 'server-didi-correo.js')
+        const { mtimeMs } = await stat(rutaModulo)
+        const modulo = `${pathToFileURL(rutaModulo).href}?v=${mtimeMs}`
+        const { didiCorreoRouter } = await import(/* @vite-ignore */ modulo)
+        server.middlewares.use('/api/didi-correo', didiCorreoRouter)
+        server.watcher.add(rutaModulo)
+        server.watcher.on('change', (archivo) => {
+          if (path.resolve(archivo) !== rutaModulo) return
+          void server.restart()
+        })
+      } catch (err) {
+        server.config.logger.warn(
+          '  [didi-correo] No se pudo montar /api/didi-correo: ' +
+            (err instanceof Error ? err.message : String(err)),
+        )
+      }
+    },
+  }
+}
+
+/**
  * Monta la API de la integración 2Chat (/api/2chat) dentro del dev server de
  * Vite, igual que insightsDirectivoDevApi. En producción la sirve server.js.
  */
@@ -220,7 +250,7 @@ function alegraDevApi(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), insightsDirectivoDevApi(), twoChatDevApi(), cresiumDevApi(), alegraDevApi(), adminIntegracionesDevApi(), cabifyDevApi(), cabifyHojaDevApi()],
+  plugins: [react(), insightsDirectivoDevApi(), twoChatDevApi(), cresiumDevApi(), alegraDevApi(), adminIntegracionesDevApi(), cabifyDevApi(), cabifyHojaDevApi(), didiCorreoDevApi()],
   esbuild: {
     drop: ['console', 'debugger'],
   },
