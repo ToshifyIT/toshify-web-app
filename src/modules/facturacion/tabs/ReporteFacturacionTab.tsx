@@ -5,7 +5,7 @@ import { useColumnasParejas } from '../../../hooks/useColumnasParejas'
 import { supabase } from '../../../lib/supabase'
 import { Alerta, avisar } from '../../../components/ui/alertas'
 import { formatNombreCompleto } from '../../../utils/conductorUtils'
-import { showError, showSuccess, showWarning } from '../../../utils/toast'
+import { showError, showInfo, showSuccess, showWarning } from '../../../utils/toast'
 import { tieneGncEnFecha, type GncHistorialEntry } from '../../../utils/gncHistorial'
 import { evaluarCierre, timestampCierre, descuentoCierre, CIERRE_DEFAULTS, type ParamsCierre } from '../utils/cierreAsignacion'
 import { construirSaldosAnteriores } from '../utils/saldoAnterior'
@@ -21,6 +21,7 @@ import {
 } from '../utils/promocionesFacturacion'
 import type { DiaPromocion, LineaPromocion, PagoDiarioB1 } from '../utils/promocionesFacturacion'
 import { cruzarPagosDidi, leerExcelDidi, palabrasNombreDidi, type CandidatoDidi, type MetodoCruceDidi, type NoCruzadoDidi } from '../utils/pagosDidi'
+import { leerCorreoDidi } from '../utils/correoDidi'
 import { etiquetaIvaLinea, ivaDeLinea, montoBruto, montoNeto } from '../../../utils/facturacionIva'
 import { esFacturaA } from '../utils/tipoFactura'
 import {
@@ -1127,6 +1128,9 @@ const UMBRAL_PAGOS_REPETIDOS = 0.8
 
 /** Botón para subir el Excel de pagos Cabify. Oculto: los pagos se traen de la hoja de Cabify. */
 const MOSTRAR_SUBIDA_EXCEL_CABIFY = false
+
+/** Botón para subir el Excel de pagos DiDi. Oculto: los pagos se traen del correo de DiDi. */
+const MOSTRAR_SUBIDA_EXCEL_DIDI = false
 
 export function ReporteFacturacionTab() {
   const { profile } = useAuth()
@@ -7712,10 +7716,7 @@ export function ReporteFacturacionTab() {
     }
   }
 
-  /**
-   * Pagos DiDi: lee el Excel, lo cruza con los conductores facturados de la semana
-   * (por celular o nombre) y abre la vista previa. No registra nada.
-   */
+  /** Pagos DiDi subiendo el Excel a mano (botón oculto, ver MOSTRAR_SUBIDA_EXCEL_DIDI). */
   async function handleDidiFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) return
@@ -7724,99 +7725,143 @@ export function ReporteFacturacionTab() {
 
     setLoadingDidiPagos(true)
     try {
-      const lectura = await leerExcelDidi(await file.arrayBuffer())
-      if (!lectura.ok) {
-        await Alerta.fire({ icon: 'error', title: 'El archivo no tiene el formato de DiDi', text: lectura.error, confirmButtonText: 'Entendido' })
-        return
-      }
-      if (lectura.filas.length === 0) {
-        Alerta.fire('Sin pagos', 'El archivo no tiene conductores con monto mayor a 0.', 'warning')
-        return
-      }
-
-      // Una facturación por conductor (la de la semana en pantalla)
-      const factPorConductor = new Map<string, typeof facturaciones[0]>()
-      for (const f of facturaciones) {
-        if (f.conductor_id && f.id && !factPorConductor.has(f.conductor_id)) factPorConductor.set(f.conductor_id, f)
-      }
-      const conductorIds = [...factPorConductor.keys()]
-      const factIds = [...factPorConductor.values()].map(f => f.id)
-
-      // Celulares y nombre de la ficha; y los que ya tienen Pago DiDi en esta semana
-      const semanaNum = periodo?.semana || getISOWeek(semanaActual.inicio)
-      const anioNum = periodo?.anio || getISOWeekYear(semanaActual.inicio)
-      const fichas = new Map<string, { nombre: string; telefonos: string[] }>()
-      const yaRegistradas = new Set<string>()
-      for (let i = 0; i < conductorIds.length; i += 200) {
-        const { data, error } = await (supabase.from('conductores') as any)
-          .select('id, nombres, apellidos, telefono_contacto, telefono_secundario')
-          .in('id', conductorIds.slice(i, i + 200))
-        if (error) throw error
-        for (const c of (data || []) as any[]) {
-          fichas.set(c.id, {
-            nombre: `${c.nombres || ''} ${c.apellidos || ''}`.trim(),
-            telefonos: [c.telefono_contacto, c.telefono_secundario].filter(Boolean),
-          })
-        }
-      }
-      for (let i = 0; i < factIds.length; i += 200) {
-        const { data, error } = await (supabase.from('pagos_conductores') as any)
-          .select('referencia_id')
-          .eq('tipo_cobro', 'facturacion_semanal')
-          .in('referencia_id', factIds.slice(i, i + 200))
-          .ilike('referencia', `Pago DiDi S${semanaNum}/${anioNum}%`)
-        if (error) throw error
-        for (const p of (data || []) as Array<{ referencia_id: string }>) yaRegistradas.add(String(p.referencia_id))
-      }
-
-      // Se cruza contra el nombre de la facturación y el de la ficha
-      const candidatos: CandidatoDidi[] = []
-      for (const [conductorId, f] of factPorConductor) {
-        const ficha = fichas.get(conductorId)
-        const telefonos = ficha?.telefonos || []
-        candidatos.push({ conductor_id: conductorId, nombre: f.conductor_nombre || '', telefonos })
-        if (ficha?.nombre && palabrasNombreDidi(ficha.nombre).join(' ') !== palabrasNombreDidi(f.conductor_nombre).join(' ')) {
-          candidatos.push({ conductor_id: conductorId, nombre: ficha.nombre, telefonos })
-        }
-      }
-
-      const { cruces, noCruzados } = cruzarPagosDidi(lectura.filas, candidatos)
-      const filas: PagoDidiFila[] = cruces.map(c => {
-        const f = factPorConductor.get(c.conductor_id)!
-        return {
-          conductor_id: c.conductor_id,
-          facturacion_id: f.id,
-          conductor_nombre: f.conductor_nombre || '',
-          conductor_dni: f.conductor_dni || '',
-          conductor_cuit: f.conductor_cuit || '',
-          patente: f.vehiculo_patente || '',
-          total_a_pagar: Number(f.total_a_pagar) || 0,
-          monto_cobrado: f.monto_cobrado || 0,
-          monto_didi: c.monto,
-          metodo: c.metodo,
-          excel: c.filas.map(x => `${x.nombre} · ${x.telefono}`).join(' / '),
-          ya_registrado: yaRegistradas.has(String(f.id)),
-        }
-      }).sort((a, b) => a.conductor_nombre.localeCompare(b.conductor_nombre))
-
-      // Pagos en efectivo / ajustes cargados después del cálculo: se ven en la columna Saldo
-      const posterioresDidi = await posterioresPorFacturacion(filas)
-      // ¿Es el archivo de la semana anterior? (DiDi no trae semana: solo por montos)
-      const avisoDidi = await detectarPagosRepetidos(
-        'DiDi',
-        filas.map(r => ({ conductor_id: r.conductor_id, nombre: r.conductor_nombre, monto: r.monto_didi })),
-      )
-      setAvisoPagosRepetidos(avisoDidi)
-      setDidiPagosData(filas.map(r => ({ ...r, posteriores: posterioresDidi.get(r.facturacion_id) || 0 })))
-      setDidiNoCruzados(noCruzados)
-      setDidiIgnoradas(lectura.ignoradasMontoCero)
-      setShowDidiPagosPreview(true)
-      if (avisoDidi) showWarning('Pagos DiDi', `El archivo parece el de la semana ${avisoDidi.semanaAnterior}. Revisá el aviso antes de confirmar.`)
+      await mostrarPreviewPagosDidi(await file.arrayBuffer())
     } catch (error: any) {
       showError('Error', `No se pudo leer el archivo de DiDi: ${error.message || error}`)
     } finally {
       setLoadingDidiPagos(false)
     }
+  }
+
+  /**
+   * Traer pagos DiDi: busca el último correo "Retenciones Didi" que llegó la semana
+   * siguiente a la que está en pantalla y abre la vista previa con su Excel. No registra nada.
+   */
+  async function traerPagosDidiDeCorreo() {
+    const semanaNum = periodo?.semana || getISOWeek(semanaActual.inicio)
+    const anioNum = periodo?.anio || getISOWeekYear(semanaActual.inicio)
+    setLoadingDidiPagos(true)
+    try {
+      const resultado = await leerCorreoDidi(semanaNum, anioNum)
+      if (!resultado.ok) {
+        await avisar(
+          resultado.sinCorreo ? 'Todavía no está el correo de DiDi' : 'No se pudo leer el correo de DiDi',
+          resultado.motivo,
+          resultado.sinCorreo ? 'info' : 'error',
+        )
+        return
+      }
+      const { correo, otrosCorreos } = resultado
+      const fecha = format(new Date(correo.fecha), "dd/MM 'a las' HH:mm")
+      const abierto = await mostrarPreviewPagosDidi(resultado.archivo)
+      if (abierto) {
+        showInfo(
+          'Pagos DiDi',
+          `Se usó el correo del ${fecha} (${correo.adjunto}).${otrosCorreos > 0 ? ` Había ${otrosCorreos + 1} correos esa semana: se tomó el último.` : ''}`,
+        )
+      }
+    } catch (error: any) {
+      showError('Pagos DiDi', `No se pudo leer el correo de DiDi: ${error.message || error}`)
+    } finally {
+      setLoadingDidiPagos(false)
+    }
+  }
+
+  /**
+   * Pagos DiDi: lee el Excel, lo cruza con los conductores facturados de la semana
+   * (por celular o nombre) y abre la vista previa. No registra nada.
+   * Devuelve si se abrió la vista previa.
+   */
+  async function mostrarPreviewPagosDidi(archivo: ArrayBuffer): Promise<boolean> {
+    const lectura = await leerExcelDidi(archivo)
+    if (!lectura.ok) {
+      await Alerta.fire({ icon: 'error', title: 'El archivo no tiene el formato de DiDi', text: lectura.error, confirmButtonText: 'Entendido' })
+      return false
+    }
+    if (lectura.filas.length === 0) {
+      Alerta.fire('Sin pagos', 'El archivo no tiene conductores con monto mayor a 0.', 'warning')
+      return false
+    }
+
+    // Una facturación por conductor (la de la semana en pantalla)
+    const factPorConductor = new Map<string, typeof facturaciones[0]>()
+    for (const f of facturaciones) {
+      if (f.conductor_id && f.id && !factPorConductor.has(f.conductor_id)) factPorConductor.set(f.conductor_id, f)
+    }
+    const conductorIds = [...factPorConductor.keys()]
+    const factIds = [...factPorConductor.values()].map(f => f.id)
+
+    // Celulares y nombre de la ficha; y los que ya tienen Pago DiDi en esta semana
+    const semanaNum = periodo?.semana || getISOWeek(semanaActual.inicio)
+    const anioNum = periodo?.anio || getISOWeekYear(semanaActual.inicio)
+    const fichas = new Map<string, { nombre: string; telefonos: string[] }>()
+    const yaRegistradas = new Set<string>()
+    for (let i = 0; i < conductorIds.length; i += 200) {
+      const { data, error } = await (supabase.from('conductores') as any)
+        .select('id, nombres, apellidos, telefono_contacto, telefono_secundario')
+        .in('id', conductorIds.slice(i, i + 200))
+      if (error) throw error
+      for (const c of (data || []) as any[]) {
+        fichas.set(c.id, {
+          nombre: `${c.nombres || ''} ${c.apellidos || ''}`.trim(),
+          telefonos: [c.telefono_contacto, c.telefono_secundario].filter(Boolean),
+        })
+      }
+    }
+    for (let i = 0; i < factIds.length; i += 200) {
+      const { data, error } = await (supabase.from('pagos_conductores') as any)
+        .select('referencia_id')
+        .eq('tipo_cobro', 'facturacion_semanal')
+        .in('referencia_id', factIds.slice(i, i + 200))
+        .ilike('referencia', `Pago DiDi S${semanaNum}/${anioNum}%`)
+      if (error) throw error
+      for (const p of (data || []) as Array<{ referencia_id: string }>) yaRegistradas.add(String(p.referencia_id))
+    }
+
+    // Se cruza contra el nombre de la facturación y el de la ficha
+    const candidatos: CandidatoDidi[] = []
+    for (const [conductorId, f] of factPorConductor) {
+      const ficha = fichas.get(conductorId)
+      const telefonos = ficha?.telefonos || []
+      candidatos.push({ conductor_id: conductorId, nombre: f.conductor_nombre || '', telefonos })
+      if (ficha?.nombre && palabrasNombreDidi(ficha.nombre).join(' ') !== palabrasNombreDidi(f.conductor_nombre).join(' ')) {
+        candidatos.push({ conductor_id: conductorId, nombre: ficha.nombre, telefonos })
+      }
+    }
+
+    const { cruces, noCruzados } = cruzarPagosDidi(lectura.filas, candidatos)
+    const filas: PagoDidiFila[] = cruces.map(c => {
+      const f = factPorConductor.get(c.conductor_id)!
+      return {
+        conductor_id: c.conductor_id,
+        facturacion_id: f.id,
+        conductor_nombre: f.conductor_nombre || '',
+        conductor_dni: f.conductor_dni || '',
+        conductor_cuit: f.conductor_cuit || '',
+        patente: f.vehiculo_patente || '',
+        total_a_pagar: Number(f.total_a_pagar) || 0,
+        monto_cobrado: f.monto_cobrado || 0,
+        monto_didi: c.monto,
+        metodo: c.metodo,
+        excel: c.filas.map(x => `${x.nombre} · ${x.telefono}`).join(' / '),
+        ya_registrado: yaRegistradas.has(String(f.id)),
+      }
+    }).sort((a, b) => a.conductor_nombre.localeCompare(b.conductor_nombre))
+
+    // Pagos en efectivo / ajustes cargados después del cálculo: se ven en la columna Saldo
+    const posterioresDidi = await posterioresPorFacturacion(filas)
+    // ¿Es el archivo de la semana anterior? (DiDi no trae semana: solo por montos)
+    const avisoDidi = await detectarPagosRepetidos(
+      'DiDi',
+      filas.map(r => ({ conductor_id: r.conductor_id, nombre: r.conductor_nombre, monto: r.monto_didi })),
+    )
+    setAvisoPagosRepetidos(avisoDidi)
+    setDidiPagosData(filas.map(r => ({ ...r, posteriores: posterioresDidi.get(r.facturacion_id) || 0 })))
+    setDidiNoCruzados(noCruzados)
+    setDidiIgnoradas(lectura.ignoradasMontoCero)
+    setShowDidiPagosPreview(true)
+    if (avisoDidi) showWarning('Pagos DiDi', `El archivo parece el de la semana ${avisoDidi.semanaAnterior}. Revisá el aviso antes de confirmar.`)
+    return true
   }
 
   async function procesarPagosDidiBatch() {
@@ -7840,7 +7885,7 @@ export function ReporteFacturacionTab() {
         html: `<div style="text-align:left;font-size:13px;">
           <p style="margin:0 0 8px 0"><strong>${verificacion.titulo}</strong></p>
           ${lista ? `<p style="margin:0 0 4px 0">Conductores afectados:</p><ul style="margin:0 0 8px 18px;padding:0">${lista}${resto}</ul>` : ''}
-          <p style="margin:0;color:#6B7280;font-size:12px">Recargá la página y volvé a cargar el Excel de Pagos DiDi.</p>
+          <p style="margin:0;color:#6B7280;font-size:12px">Recargá la página y volvé a traer los pagos DiDi.</p>
         </div>`,
         confirmButtonText: 'Entendido',
         confirmButtonColor: '#7C3AED',
@@ -12803,10 +12848,19 @@ export function ReporteFacturacionTab() {
                           </button>
                         </>
                       )}
-                      <input type="file" ref={didiFileInputRef} accept=".xlsx,.xls" style={{ display: 'none' }} onChange={handleDidiFileUpload} />
-                      <button className="fact-btn-export fact-btn--preview" onClick={() => didiFileInputRef.current?.click()} disabled={loadingDidiPagos || facturacionesFiltradas.length === 0}>
-                        {loadingDidiPagos ? <Loader2 size={12} className="spinning" /> : <Upload size={12} />} Pagos DiDi
+                      <button className="fact-btn-export fact-btn--preview" onClick={() => void traerPagosDidiDeCorreo()} disabled={loadingDidiPagos || facturacionesFiltradas.length === 0} title="Trae el Excel del último correo de retenciones de DiDi de esta semana">
+                        {loadingDidiPagos ? <Loader2 size={12} className="spinning" /> : <RefreshCw size={12} />} Traer pagos DiDi
                       </button>
+                      {/* Subida del Excel de pagos DiDi: oculta desde que los pagos se traen del correo
+                          de DiDi. Se decide más adelante si se elimina. */}
+                      {MOSTRAR_SUBIDA_EXCEL_DIDI && (
+                        <>
+                          <input type="file" ref={didiFileInputRef} accept=".xlsx,.xls" style={{ display: 'none' }} onChange={handleDidiFileUpload} />
+                          <button className="fact-btn-export fact-btn--preview" onClick={() => didiFileInputRef.current?.click()} disabled={loadingDidiPagos || facturacionesFiltradas.length === 0}>
+                            {loadingDidiPagos ? <Loader2 size={12} className="spinning" /> : <Upload size={12} />} Pagos DiDi
+                          </button>
+                        </>
+                      )}
                     </>
                   )}
                 </div>

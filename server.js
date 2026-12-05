@@ -19,6 +19,8 @@ import { twoChatRouter } from './server-2chat.js'
 import { cabifyRouter, obtenerTokenCabifyParaCompany, requireUsuario } from './server-cabify.js'
 // Facturación Cabify: escribe la semana en la hoja de Google de Cabify de cada grupo (cuenta de servicio)
 import { cabifyHojaRouter, iniciarReintentosCabifyHoja } from './server-cabify-hoja.js'
+// Facturación DiDi: trae el Excel de retenciones del correo semanal de DiDi (Gmail solo lectura)
+import { didiCorreoRouter } from './server-didi-correo.js'
 // Integración Cresium -> Alegra: movimientos bancarios y carga en Alegra (claves solo en el servidor)
 import { cresiumRouter, iniciarSyncAutomaticoCresium } from './server-cresium.js'
 // Integraciones > Alegra: Excel de ARCA (comprobantes recibidos) -> Alegra (token solo en el servidor)
@@ -66,6 +68,8 @@ app.use('/api/cabify', cabifyRouter)
 app.use('/api/cabify-hoja', cabifyHojaRouter)
 // Envíos a la hoja de Cabify que quedaron pendientes o cortados: se retoman cada 5 minutos
 iniciarReintentosCabifyHoja()
+// Correo semanal de DiDi con las retenciones (Facturación > Traer pagos DiDi)
+app.use('/api/didi-correo', didiCorreoRouter)
 
 // Rutas /api/cresium (Integraciones > Cresium, archivo aparte)
 app.use('/api/cresium', cresiumRouter)
