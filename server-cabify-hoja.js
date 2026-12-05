@@ -32,6 +32,10 @@
  *   CABIFY_HOJA_DESDE  (YYYY-MM-DD) semanas cerradas desde ese día cuentan como "falta enviar"
  *                      si no tienen envío. Las cerradas antes no se reclaman.
  *   CABIFY_HOJA_AUTO=0 apaga los reintentos automáticos.
+ *   CABIFY_HOJA_SEDE_ID  sede cuyas semanas se escriben en las hojas (Buenos Aires: las hojas son de
+ *                        esa flota). Las semanas de otras sedes (Pruebas, Bariloche) no se envían: si
+ *                        no, una semana de Pruebas cerrada antes ocuparía la semana en la hoja y la de
+ *                        Buenos Aires se daría por "ya cargada" sin escribirse.
  *
  * Lo monta server.js en producción y vite.config.ts en desarrollo. Los reintentos
  * automáticos los arranca solo server.js (iniciarReintentosCabifyHoja).
@@ -466,6 +470,12 @@ function gruposConfigurados() {
   return Object.keys(GRUPOS).map(configGrupo).filter((c) => c.spreadsheetId)
 }
 
+/** ¿Las semanas de esta sede se escriben en las hojas de Cabify? (CABIFY_HOJA_SEDE_ID) */
+function sedeConHojaCabify(sedeId) {
+  const sede = String(process.env.CABIFY_HOJA_SEDE_ID || '').trim()
+  return !sede || sede === String(sedeId || '')
+}
+
 /* ---------------------------------- Rutas ---------------------------------- */
 
 // express() y no Router(): en desarrollo vite lo monta como middleware suelto y sin la app
@@ -491,8 +501,10 @@ cabifyHojaRouter.post('/enviar', async (req, res) => {
     if (rango.inicio !== fechaInicio || rango.fin !== fechaFin) {
       return res.status(400).json({ ok: false, motivo: `Las fechas no corresponden a la semana ${semana}/${anio}` })
     }
-    const [periodo] = await db(`periodos_facturacion?id=eq.${periodoId}&select=id,semana,anio,fecha_inicio,fecha_fin,estado`)
+    const [periodo] = await db(`periodos_facturacion?id=eq.${periodoId}&select=id,semana,anio,fecha_inicio,fecha_fin,estado,sede_id`)
     if (!periodo) return res.status(404).json({ ok: false, motivo: 'No se encontró el período' })
+    // Semana de otra sede (Pruebas, Bariloche): no va a las hojas de Cabify. No es un error.
+    if (!sedeConHojaCabify(periodo.sede_id)) return res.json({ ok: true, desactivado: true })
     if (String(periodo.estado).toLowerCase() !== 'cerrado') {
       return res.status(409).json({ ok: false, motivo: 'Solo se envía a la hoja de Cabify una semana cerrada.' })
     }
@@ -567,7 +579,9 @@ cabifyHojaRouter.get('/estado', async (req, res) => {
     if (!usuario) return
     const periodoId = String(req.query.periodoId || '')
     if (!/^[0-9a-f-]{36}$/i.test(periodoId)) return res.status(400).json({ ok: false, motivo: 'Período inválido' })
-    const [periodo] = await db(`periodos_facturacion?id=eq.${periodoId}&select=estado,fecha_cierre`)
+    const [periodo] = await db(`periodos_facturacion?id=eq.${periodoId}&select=estado,fecha_cierre,sede_id`)
+    // Otra sede: no tiene envío a las hojas de Cabify, así que no hay nada que reclamar.
+    if (periodo && !sedeConHojaCabify(periodo.sede_id)) return res.json({ ok: true, cerrado: false, reclamar: false, grupos: [] })
     const desde = process.env.CABIFY_HOJA_DESDE
     const cerrado = String(periodo?.estado || '').toLowerCase() === 'cerrado'
     const reclamar = cerrado && !!desde && FECHA_RE.test(desde) && !!periodo?.fecha_cierre && periodo.fecha_cierre.slice(0, 10) >= desde
@@ -595,6 +609,215 @@ cabifyHojaRouter.get('/estado', async (req, res) => {
   } catch (err) {
     console.error('[cabify-hoja] /estado:', err?.message || err)
     res.status(500).json({ ok: false, motivo: err?.message || 'No se pudo leer el estado del envío' })
+  }
+})
+
+/* ------------------- Pagos: hojas de solo lectura de Cabify -------------------- */
+
+/**
+ * Los lunes Cabify pega en su hoja de SOLO LECTURA (una por grupo) lo que realmente le
+ * descontó a cada conductor. Antes Gandhy lo bajaba a un Excel y lo subía en Pagos Cabify;
+ * ahora la app lo pide acá y arma la misma vista previa. Acá solo se lee: los pagos los
+ * registra la app cuando el usuario confirma.
+ *
+ * Hojas en el .env (ID o URL), igual que las editables:
+ *   CABIFY_LECTURA_CG_ID,  CABIFY_LECTURA_CG_GID  (pestaña, por defecto 0 = "Estado Semanal - Saldo a pagar")
+ *   CABIFY_LECTURA_44D_ID, CABIFY_LECTURA_44D_GID
+ * Alcanza con que la cuenta de servicio pueda VER la hoja (se lee con permiso de solo lectura).
+ */
+const GRUPOS_LECTURA = {
+  CG: { nombre: 'Grupo CG', envId: 'CABIFY_LECTURA_CG_ID', envGid: 'CABIFY_LECTURA_CG_GID' },
+  '44D': { nombre: '44 Dreams', envId: 'CABIFY_LECTURA_44D_ID', envGid: 'CABIFY_LECTURA_44D_GID' },
+}
+
+/**
+ * Columnas que se usan, por el título de la fila 1 (sin acentos ni mayúsculas). Se buscan por
+ * nombre y no por letra: Grupo CG y 44 Dreams tienen distintas columnas en el medio.
+ * El DNI viene en la columna "CUIT" (en CG con puntos, en 44 Dreams como número).
+ */
+const COLUMNAS_LECTURA = {
+  concatenado: 'concatenado',
+  anio: 'ano',
+  semana: 'semana fact.',
+  conductor: 'conductor',
+  email: 'email',
+  patente: 'patente',
+  dni: 'cuit',
+  importeContrato: 'importe contrato',
+  excedentes: 'excedentes',
+  disponible: 'disponible para descontar',
+  descontado: 'importe descontado / total a pagar',
+  saldo: 'saldo adeudado',
+}
+const COLUMNAS_OBLIGATORIAS = ['anio', 'semana', 'conductor', 'dni', 'descontado']
+
+function configLectura(grupo) {
+  const g = GRUPOS_LECTURA[grupo]
+  const spreadsheetId = idDeHoja(process.env[g.envId])
+  const gid = Number(process.env[g.envGid] ?? 0)
+  return { ...g, grupo, spreadsheetId, gid: Number.isFinite(gid) ? gid : 0 }
+}
+
+function sheetsSoloLectura() {
+  const clientEmail = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL
+  const privateKey = process.env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY?.replace(/\\n/g, '\n')
+  if (!clientEmail || !privateKey) {
+    throw new ErrorEnvio('El servidor no tiene cargadas las credenciales de Google (cuenta de servicio). Avisá a sistemas.', false)
+  }
+  const auth = new google.auth.GoogleAuth({
+    credentials: { client_email: clientEmail, private_key: privateKey },
+    scopes: ['https://www.googleapis.com/auth/spreadsheets.readonly'],
+  })
+  return google.sheets({ version: 'v4', auth })
+}
+
+const normalizarTitulo = (v) =>
+  String(v ?? '').normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().replace(/\s+/g, ' ').trim()
+
+/** Celda de dinero: vacía = 0 (el conductor no generó); número tal cual; cualquier otra cosa = inválida. */
+function dineroCelda(v) {
+  if (v === '' || v === null || v === undefined) return 0
+  if (typeof v === 'number' && Number.isFinite(v)) return redondear2(v)
+  return NaN
+}
+
+/** Lee la semana de un grupo. Devuelve { filas } o tira ErrorEnvio con el motivo para el usuario. */
+async function leerSemanaGrupo(sheets, cfg, semana, anio) {
+  let titulo
+  try {
+    const meta = await sheets.spreadsheets.get({ spreadsheetId: cfg.spreadsheetId, fields: 'sheets.properties(sheetId,title)' })
+    titulo = meta.data.sheets?.find((s) => s.properties?.sheetId === cfg.gid)?.properties?.title
+  } catch (err) {
+    const status = Number(err?.code ?? err?.response?.status)
+    const cuenta = process.env.GOOGLE_SERVICE_ACCOUNT_EMAIL || 'la cuenta de servicio de Toshify'
+    if (status === 403) throw new ErrorEnvio(`Toshify no puede ver la hoja de ${cfg.nombre}. Hay que compartirla (como Lector alcanza) con ${cuenta}.`, false)
+    throw explicarError(err, cfg)
+  }
+  if (!titulo) throw new ErrorEnvio(`La hoja de ${cfg.nombre} no tiene la pestaña configurada (gid ${cfg.gid}). Revisá el enlace configurado.`, false)
+
+  let valores
+  try {
+    const r = await sheets.spreadsheets.values.get({
+      spreadsheetId: cfg.spreadsheetId,
+      range: `'${titulo.replace(/'/g, "''")}'`,
+      // El número real (2516076.84) y no el texto de pantalla ($2.516.076,84): sin problemas de puntos y comas.
+      valueRenderOption: 'UNFORMATTED_VALUE',
+    })
+    valores = r.data.values || []
+  } catch (err) {
+    throw explicarError(err, cfg)
+  }
+
+  const encabezado = (valores[0] || []).map(normalizarTitulo)
+  const col = {}
+  for (const [clave, tituloCol] of Object.entries(COLUMNAS_LECTURA)) col[clave] = encabezado.indexOf(tituloCol)
+  const faltantes = COLUMNAS_OBLIGATORIAS.filter((c) => col[c] < 0).map((c) => `"${COLUMNAS_LECTURA[c]}"`)
+  if (faltantes.length) {
+    throw new ErrorEnvio(`La hoja de ${cfg.nombre} no tiene las columnas ${faltantes.join(', ')} en la fila 1. Puede que Cabify haya cambiado la estructura.`, false)
+  }
+
+  const concatenado = `${semana}${anio}`
+  const celda = (fila, clave) => (col[clave] >= 0 ? fila[col[clave]] : undefined)
+  const filas = []
+  valores.forEach((fila, i) => {
+    if (i === 0) return
+    // La hoja está ordenada por Cabify (no por fecha): se filtra por semana, no por posición.
+    const esSemana = (Number(celda(fila, 'anio')) === anio && Number(celda(fila, 'semana')) === semana)
+      || (col.concatenado >= 0 && String(celda(fila, 'concatenado') ?? '').trim() === concatenado)
+    if (!esSemana) return
+    const conductor = String(celda(fila, 'conductor') ?? '').trim()
+    const dni = String(celda(fila, 'dni') ?? '').replace(/\D/g, '')
+    const montos = {}
+    const invalidos = []
+    for (const clave of ['importeContrato', 'excedentes', 'disponible', 'descontado', 'saldo']) {
+      const v = dineroCelda(celda(fila, clave))
+      if (Number.isNaN(v)) invalidos.push(`"${COLUMNAS_LECTURA[clave]}" no es un número (${String(celda(fila, clave)).slice(0, 30)})`)
+      montos[clave] = Number.isNaN(v) ? 0 : v
+    }
+    if (!conductor && !dni && montos.descontado === 0) return // fila vacía
+    let motivo = null
+    if (!dni) motivo = 'Sin DNI en la hoja'
+    else if (invalidos.length) motivo = invalidos.join('; ')
+    else if (montos.descontado < 0) motivo = 'Importe descontado negativo'
+    filas.push({
+      fila: i + 1,
+      conductor,
+      email: String(celda(fila, 'email') ?? '').trim(),
+      patente: String(celda(fila, 'patente') ?? '').trim(),
+      dni,
+      ...montos,
+      motivo,
+    })
+  })
+  return { filas }
+}
+
+/**
+ * GET /pagos?semana=48&anio=2026&periodoId=...
+ * Lo que Cabify cargó esa semana en su hoja de solo lectura, por grupo, con el conductor de
+ * Toshify de cada DNI (y su sede, para que la app muestre solo los de la sede elegida).
+ * faltan: conductores que mandamos a la hoja editable al cerrar la semana (periodoId) y que
+ * Cabify todavía no cargó.
+ */
+cabifyHojaRouter.get('/pagos', async (req, res) => {
+  try {
+    const usuario = await requireUsuario(req, res)
+    if (!usuario) return
+    const semana = Number(req.query.semana)
+    const anio = Number(req.query.anio)
+    const periodoId = String(req.query.periodoId || '')
+    if (!Number.isInteger(semana) || semana < 1 || semana > 53 || !Number.isInteger(anio) || anio < 2020) {
+      return res.status(400).json({ ok: false, motivo: 'Semana o año inválidos' })
+    }
+    const configurados = Object.keys(GRUPOS_LECTURA).map(configLectura).filter((c) => c.spreadsheetId)
+    if (configurados.length === 0) {
+      return res.json({ ok: false, motivo: 'Este servidor todavía no tiene configuradas las hojas de solo lectura de Cabify (CABIFY_LECTURA_*).' })
+    }
+    const sheets = sheetsSoloLectura()
+
+    const leidos = await Promise.all(configurados.map(async (cfg) => {
+      try {
+        return { cfg, ...(await leerSemanaGrupo(sheets, cfg, semana, anio)) }
+      } catch (err) {
+        return { cfg, error: explicarError(err, cfg).message }
+      }
+    }))
+
+    // Conductor de Toshify por DNI (sin puntos), con su sede.
+    // Se busca por la lista de DNI (de a 150) y no trayendo todos: la API corta en 1000 filas.
+    const dnis = [...new Set(leidos.flatMap((l) => (l.filas || []).map((f) => f.dni)).filter(Boolean))]
+    const porDni = new Map()
+    for (let i = 0; i < dnis.length; i += 150) {
+      const lote = dnis.slice(i, i + 150)
+      const conductores = await db(`conductores?select=id,numero_dni,sede_id&numero_dni=in.(${lote.join(',')})`)
+      for (const c of conductores || []) {
+        const d = String(c.numero_dni).replace(/\D/g, '')
+        if (!porDni.has(d)) porDni.set(d, c)
+      }
+    }
+
+    // Lo que mandamos a la hoja editable al cerrar esa semana (de esta sede).
+    const envios = /^[0-9a-f-]{36}$/i.test(periodoId)
+      ? await db(`cabify_hoja_envios?periodo_id=eq.${periodoId}&estado=eq.ok&select=grupo,filas`).catch(() => [])
+      : []
+
+    const grupos = leidos.map(({ cfg, filas, error }) => {
+      if (error) return { grupo: cfg.grupo, nombre: cfg.nombre, ok: false, error, filas: [], enviadas: null, faltan: [] }
+      const conConductor = filas.map((f) => {
+        const c = porDni.get(f.dni)
+        return { ...f, conductorId: c?.id ?? null, sedeId: c?.sede_id ?? null }
+      })
+      const envio = envios.find((e) => e.grupo === cfg.grupo)
+      const cargados = new Set(filas.map((f) => f.dni))
+      const faltan = envio
+        ? (envio.filas || []).filter((f) => f.dni && !cargados.has(String(f.dni))).map((f) => ({ conductor: f.conductor, dni: f.dni }))
+        : []
+      return { grupo: cfg.grupo, nombre: cfg.nombre, ok: true, filas: conConductor, enviadas: envio ? (envio.filas || []).length : null, faltan }
+    })
+    res.json({ ok: true, semana, anio, grupos })
+  } catch (err) {
+    console.error('[cabify-hoja] /pagos:', err?.message || err)
+    if (!res.headersSent) res.status(500).json({ ok: false, motivo: err?.message || 'No se pudo leer la hoja de Cabify' })
   }
 })
 

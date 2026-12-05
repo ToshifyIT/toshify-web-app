@@ -337,3 +337,56 @@ export async function estadoHojaCabify(periodoId: string): Promise<EstadoHojaCab
     return { ok: false, motivo: 'No hubo conexión con el servidor.' }
   }
 }
+
+/* ------------------------ Pagos desde la hoja de Cabify ------------------------ */
+
+/** Una fila de la hoja de solo lectura de Cabify (lo que Cabify descontó esa semana). */
+export interface FilaPagoHojaCabify {
+  fila: number
+  conductor: string
+  email: string
+  patente: string
+  dni: string
+  importeContrato: number
+  excedentes: number
+  disponible: number
+  descontado: number
+  saldo: number
+  /** Por qué la fila no se puede cargar (sin DNI, monto que no es número…). null = está bien. */
+  motivo: string | null
+  conductorId: string | null
+  sedeId: string | null
+}
+
+export interface PagosGrupoHojaCabify {
+  grupo: GrupoHojaCabify
+  nombre: string
+  ok: boolean
+  error?: string
+  filas: FilaPagoHojaCabify[]
+  /** Filas que mandamos a la hoja editable al cerrar la semana (null: no hubo envío). */
+  enviadas: number | null
+  /** Conductores que mandamos y Cabify todavía no cargó. */
+  faltan: Array<{ conductor: string; dni: string }>
+}
+
+export interface PagosHojaCabify {
+  ok: boolean
+  motivo?: string
+  grupos?: PagosGrupoHojaCabify[]
+}
+
+/** Lee lo que Cabify cargó para la semana en sus hojas de solo lectura (Grupo CG y 44 Dreams). */
+export async function leerPagosHojaCabify(semana: number, anio: number, periodoId: string | null): Promise<PagosHojaCabify> {
+  try {
+    const token = await tokenSesion()
+    if (!token) return { ok: false, motivo: 'Tu sesión venció. Volvé a iniciar sesión.' }
+    const params = new URLSearchParams({ semana: String(semana), anio: String(anio), periodoId: periodoId || '' })
+    const res = await fetch(`/api/cabify-hoja/pagos?${params}`, { headers: { Authorization: `Bearer ${token}` } })
+    const cuerpo = (await res.json().catch(() => ({ ok: false }))) as PagosHojaCabify
+    if (!res.ok) return { ok: false, motivo: cuerpo.motivo || `El servidor respondió ${res.status}.` }
+    return cuerpo
+  } catch {
+    return { ok: false, motivo: 'No hubo conexión con el servidor.' }
+  }
+}
