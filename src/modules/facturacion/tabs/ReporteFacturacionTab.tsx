@@ -3,7 +3,7 @@
 import { useState, useEffect, useMemo, useRef, Fragment } from 'react'
 import { useColumnasParejas } from '../../../hooks/useColumnasParejas'
 import { supabase } from '../../../lib/supabase'
-import { Alerta } from '../../../components/ui/alertas'
+import { Alerta, avisar } from '../../../components/ui/alertas'
 import { formatNombreCompleto } from '../../../utils/conductorUtils'
 import { showError, showSuccess, showWarning } from '../../../utils/toast'
 import { tieneGncEnFecha, type GncHistorialEntry } from '../../../utils/gncHistorial'
@@ -52,6 +52,7 @@ import {
   ZapOff,
   Ticket,
   Tag,
+  RefreshCw,
 } from 'lucide-react'
 import { type ColumnDef, type Table } from '@tanstack/react-table'
 import { DataTable } from '../../../components/ui/DataTable'
@@ -113,6 +114,7 @@ import {
   descargarExcelHojaCabify,
   enviarSemanaHojaCabify,
   estadoHojaCabify,
+  leerPagosHojaCabify,
   montosCabifySemanaCerrada,
 } from '../utils/hojaCabify'
 import type { EstadoHojaCabify, GrupoHojaCabify } from '../utils/hojaCabify'
@@ -1105,6 +1107,27 @@ async function cargarFilasSiFacturaDeSemana(
   })
 }
 
+/**
+ * Excel de Pagos Cabify / Pagos DiDi que parece el de la semana anterior (cargado por error):
+ * casi todos los conductores tienen el mismo monto que el pago de esa app registrado la semana
+ * pasada, o (Cabify) la columna "Semana Fact." dice la semana anterior.
+ */
+interface AvisoPagosRepetidos {
+  app: 'Cabify' | 'DiDi'
+  semanaAnterior: number
+  anioAnterior: number
+  comparables: number // conductores del archivo que también cobraron por esa app la semana anterior
+  iguales: number // de esos, con el mismo monto
+  ejemplos: Array<{ nombre: string; monto: number }>
+  semanaArchivo: number | null // Cabify: "Semana Fact." del archivo cuando es la semana anterior
+}
+
+/** Con este porcentaje de montos iguales se avisa (lo normal es menos de la mitad). */
+const UMBRAL_PAGOS_REPETIDOS = 0.8
+
+/** Botón para subir el Excel de pagos Cabify. Oculto: los pagos se traen de la hoja de Cabify. */
+const MOSTRAR_SUBIDA_EXCEL_CABIFY = false
+
 export function ReporteFacturacionTab() {
   const { profile } = useAuth()
   const { isAdmin } = usePermissions()
@@ -1466,6 +1489,10 @@ export function ReporteFacturacionTab() {
   const [loadingDidiPagos, setLoadingDidiPagos] = useState(false)
   const [procesandoDidiPagos, setProcesandoDidiPagos] = useState(false)
   const didiFileInputRef = useRef<HTMLInputElement>(null)
+
+  // Aviso "igual a la semana anterior" de la vista previa de Pagos Cabify / DiDi. Mientras
+  // esté, Confirmar Pagos abre el aviso para decidir: "Cargar igualmente" o "Cancelar carga".
+  const [avisoPagosRepetidos, setAvisoPagosRepetidos] = useState<AvisoPagosRepetidos | null>(null)
 
   // Default: semana actual (inicializada en useState)
 
@@ -7408,67 +7435,280 @@ export function ReporteFacturacionTab() {
         return
       }
 
-      // Match con facturaciones del período actual por DNI
-      const matched: typeof cabifyPagosData = []
-      const noMatch: string[] = []
-
-      // Map por DNI normalizado — O(1) lookup en vez de O(n) por cada fila del Excel
-      const facturacionesPorDNI = new Map<string, typeof facturaciones[0]>(
-        facturaciones
-          .filter(f => f.conductor_dni)
-          .map(f => [normalizeDni(f.conductor_dni), f])
-      )
-
-      for (const exRow of excelData) {
-        const fact = facturacionesPorDNI.get(exRow.dni)
-
-        // Mostrar todos los conductores del Excel, incluyendo pagados
-
-        const yaCobrado = fact?.monto_cobrado || 0
-
-        matched.push({
-          conductor_nombre: fact?.conductor_nombre || exRow.nombre,
-          conductor_dni: exRow.dni,
-          patente: exRow.patente || fact?.vehiculo_patente || '',
-          importe_contrato: exRow.importe_contrato,
-          disponible: exRow.disponible,
-          importe_descontar: exRow.importe_descontar,
-          saldo_adeudado: exRow.saldo_adeudado,
-          total_a_pagar: fact ? Number(fact.total_a_pagar) || 0 : 0,
-          facturacion_id: fact?.id || '',
-          conductor_id: fact?.conductor_id || '',
-          conductor_cuit: fact?.conductor_cuit || '',
-          monto_cobrado: yaCobrado,
-        })
-
-        if (!fact) {
-          noMatch.push(`${exRow.nombre} (DNI: ${exRow.dni}) — sin facturación`)
-        }
+      // ¿Es el archivo de la semana anterior? "Semana Fact." (col B) que más se repite + montos
+      const conteoSemanas = new Map<number, number>()
+      for (const row of dataRows) {
+        const n = Number(row?.[1])
+        if (Number.isInteger(n) && n > 0) conteoSemanas.set(n, (conteoSemanas.get(n) || 0) + 1)
       }
-
-      if (matched.length === 0) {
-        Alerta.fire('Sin coincidencias', 'Ningún conductor del Excel coincide con las facturaciones del período actual', 'warning')
-        return
-      }
-
-      // Pagos en efectivo / ajustes cargados después del cálculo: se ven en la columna Saldo
-      const posterioresCabify = await posterioresPorFacturacion(matched)
-      setCabifyPagosData(matched.map(r => ({ ...r, posteriores: posterioresCabify.get(r.facturacion_id) || 0 })))
-      setShowCabifyPagosPreview(true)
-
-      if (noMatch.length > 0) {
-        Alerta.fire({
-          title: 'Conductores no encontrados',
-          html: `<div style="text-align:left;font-size:12px;max-height:200px;overflow-y:auto;">${noMatch.map(n => `<div>- ${n}</div>`).join('')}</div>`,
-          icon: 'info',
-          confirmButtonText: 'Entendido',
-          width: 400,
-        })
-      }
+      const semanaArchivo = [...conteoSemanas].sort((x, y) => y[1] - x[1])[0]?.[0] ?? null
+      await mostrarPreviewPagosCabify(excelData, semanaArchivo)
     } catch (error: any) {
       showError('Error', `No se pudo leer el archivo Excel: ${error.message || error}`)
     } finally {
       setLoadingCabifyPagos(false)
+    }
+  }
+
+  /** Fila de pagos Cabify, venga del Excel o de la hoja de solo lectura de Cabify. */
+  type FilaPagoCabifyEntrada = {
+    nombre: string; dni: string; patente: string; importe_contrato: number
+    disponible: number; importe_descontar: number; saldo_adeudado: number
+  }
+
+  /**
+   * Cruza las filas de pagos Cabify con la facturación de la semana (por DNI) y abre la vista
+   * previa con el aviso de archivo repetido. Lo usan la subida del Excel y "Traer pagos Cabify".
+   */
+  async function mostrarPreviewPagosCabify(
+    excelData: FilaPagoCabifyEntrada[],
+    semanaArchivo: number | null,
+    resumenHoja: string | null = null, // "Traer pagos Cabify": qué llegó de cada grupo y qué falta
+  ) {
+    // Match con facturaciones del período actual por DNI
+    const matched: typeof cabifyPagosData = []
+    const noMatch: string[] = []
+
+    // Map por DNI normalizado — O(1) lookup en vez de O(n) por cada fila del Excel
+    const facturacionesPorDNI = new Map<string, typeof facturaciones[0]>(
+      facturaciones
+        .filter(f => f.conductor_dni)
+        .map(f => [normalizeDni(f.conductor_dni), f])
+    )
+
+    for (const exRow of excelData) {
+      const fact = facturacionesPorDNI.get(exRow.dni)
+
+      // Mostrar todos los conductores del Excel, incluyendo pagados
+
+      const yaCobrado = fact?.monto_cobrado || 0
+
+      matched.push({
+        conductor_nombre: fact?.conductor_nombre || exRow.nombre,
+        conductor_dni: exRow.dni,
+        patente: exRow.patente || fact?.vehiculo_patente || '',
+        importe_contrato: exRow.importe_contrato,
+        disponible: exRow.disponible,
+        importe_descontar: exRow.importe_descontar,
+        saldo_adeudado: exRow.saldo_adeudado,
+        total_a_pagar: fact ? Number(fact.total_a_pagar) || 0 : 0,
+        facturacion_id: fact?.id || '',
+        conductor_id: fact?.conductor_id || '',
+        conductor_cuit: fact?.conductor_cuit || '',
+        monto_cobrado: yaCobrado,
+      })
+
+      if (!fact) {
+        noMatch.push(`${exRow.nombre} (DNI: ${exRow.dni}) — sin facturación`)
+      }
+    }
+
+    if (matched.length === 0) {
+      Alerta.fire('Sin coincidencias', 'Ningún conductor del archivo coincide con las facturaciones del período actual', 'warning')
+      return
+    }
+
+    // Pagos en efectivo / ajustes cargados después del cálculo: se ven en la columna Saldo
+    const posterioresCabify = await posterioresPorFacturacion(matched)
+
+    const avisoCabify = await detectarPagosRepetidos(
+      'Cabify',
+      matched.map(r => ({ conductor_id: r.conductor_id, nombre: r.conductor_nombre, monto: r.importe_descontar })),
+      semanaArchivo,
+    )
+    setAvisoPagosRepetidos(avisoCabify)
+
+    setCabifyPagosData(matched.map(r => ({ ...r, posteriores: posterioresCabify.get(r.facturacion_id) || 0 })))
+    setShowCabifyPagosPreview(true)
+    if (avisoCabify) showWarning('Pagos Cabify', `El archivo parece el de la semana ${avisoCabify.semanaAnterior}. Revisá el aviso antes de confirmar.`)
+
+    if (noMatch.length > 0 || resumenHoja) {
+      const listaNoMatch = noMatch.length > 0
+        ? `${resumenHoja ? '<p style="margin:10px 0 4px 0;font-weight:600;">Sin facturación en esta semana:</p>' : ''}<div style="max-height:200px;overflow-y:auto;">${noMatch.map(n => `<div>- ${n}</div>`).join('')}</div>`
+        : ''
+      Alerta.fire({
+        title: resumenHoja ? 'Pagos traídos de la hoja de Cabify' : 'Conductores no encontrados',
+        html: `<div style="text-align:left;font-size:12px;">${resumenHoja || ''}${listaNoMatch}</div>`,
+        icon: 'info',
+        confirmButtonText: 'Entendido',
+        width: resumenHoja ? 480 : 400,
+      })
+    }
+  }
+
+  /**
+   * "Traer pagos Cabify": en vez de bajar el Excel y subirlo, lee lo que Cabify cargó en sus
+   * hojas de solo lectura (Grupo CG y 44 Dreams) para la semana y abre la misma vista previa.
+   * Muestra solo los conductores de la sede elegida. Los pagos se registran recién al confirmar.
+   */
+  async function traerPagosCabifyDeHoja() {
+    if (!periodo) return
+    setLoadingCabifyPagos(true)
+    try {
+      const resultado = await leerPagosHojaCabify(periodo.semana, periodo.anio, periodo.id)
+      if (!resultado.ok || !resultado.grupos) {
+        await avisar('No se pudo leer la hoja de Cabify', resultado.motivo || 'Error desconocido', 'error')
+        return
+      }
+      const sede = sedeActualId || sedeUsuario?.id || null
+      const esc = (t: string) => t.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c] as string))
+      const filas: FilaPagoCabifyEntrada[] = []
+      const conProblema: string[] = []
+      const lineas: string[] = []
+      for (const g of resultado.grupos) {
+        if (!g.ok) {
+          lineas.push(`<li><strong>${g.nombre}:</strong> <span style="color:#dc2626">${esc(g.error || 'no se pudo leer')}</span></li>`)
+          continue
+        }
+        // De otra sede no se muestran; DNI que no está en Toshify sí (sale como "sin facturación").
+        const deLaSede = g.filas.filter(f => !sede || !f.sedeId || f.sedeId === sede)
+        let validas = 0
+        for (const f of deLaSede) {
+          if (f.motivo) { conProblema.push(`${g.nombre} · ${f.conductor || 'sin nombre'} (fila ${f.fila}): ${f.motivo}`); continue }
+          validas++
+          filas.push({
+            nombre: f.conductor, dni: f.dni, patente: f.patente, importe_contrato: f.importeContrato,
+            disponible: f.disponible, importe_descontar: f.descontado, saldo_adeudado: f.saldo,
+          })
+        }
+        const faltan = g.faltan.length > 0
+          ? `<br/><span style="color:#b45309">Faltan ${g.faltan.length} de los ${g.enviadas} que mandamos: ${g.faltan.map(x => esc(x.conductor)).join(', ')}</span>`
+          : ''
+        lineas.push(deLaSede.length === 0
+          ? `<li><strong>${g.nombre}:</strong> <span style="color:#b45309">Cabify todavía no cargó la semana ${periodo.semana}</span>${faltan}</li>`
+          : `<li><strong>${g.nombre}:</strong> ${validas} conductor${validas === 1 ? '' : 'es'}${g.enviadas != null ? ` (mandamos ${g.enviadas})` : ''}${faltan}</li>`)
+      }
+      const problemas = conProblema.length > 0
+        ? `<p style="margin:10px 0 4px 0;font-weight:600;color:#dc2626;">No se cargan (revisar en la hoja):</p><div>${conProblema.map(t => `<div>- ${esc(t)}</div>`).join('')}</div>`
+        : ''
+      const resumen = `<p style="margin:0 0 4px 0;">Semana <strong>${periodo.semana}/${periodo.anio}</strong>:</p><ul style="margin:0 0 0 18px;padding:0;">${lineas.join('')}</ul>${problemas}`
+
+      if (filas.length === 0) {
+        await Alerta.fire({ icon: 'info', title: 'No hay pagos para cargar', html: `<div style="text-align:left;font-size:12px;">${resumen}</div>`, confirmButtonText: 'Entendido', width: 480 })
+        return
+      }
+      await mostrarPreviewPagosCabify(filas, null, resumen)
+    } catch (error: any) {
+      console.error('Traer pagos Cabify:', error)
+      showError('Pagos Cabify', `No se pudo leer la hoja de Cabify: ${error.message || error}`)
+    } finally {
+      setLoadingCabifyPagos(false)
+    }
+  }
+
+  /**
+   * ¿El Excel de pagos es el de la semana anterior? Compara el monto de cada conductor con el
+   * pago de esa app que tuvo registrado la semana pasada. Lo normal es que se repita en menos
+   * de la mitad (Cabify ~40%, los que pagan el alquiler completo; DiDi ~7%); un archivo
+   * repetido da casi el 100%. En Cabify también cuenta la columna "Semana Fact." del archivo.
+   * Es solo un aviso: si la consulta falla, no se muestra.
+   */
+  async function detectarPagosRepetidos(
+    app: 'Cabify' | 'DiDi',
+    filas: Array<{ conductor_id: string; nombre: string; monto: number }>,
+    semanaArchivo: number | null = null,
+  ): Promise<AvisoPagosRepetidos | null> {
+    try {
+      const inicio = periodo?.fecha_inicio ? parseISO(periodo.fecha_inicio) : semanaActual.inicio
+      const semanaPantalla = getISOWeek(inicio)
+      const anterior = subWeeks(inicio, 1)
+      const semanaAnterior = getISOWeek(anterior)
+      const anioAnterior = getISOWeekYear(anterior)
+
+      // Monto del archivo por conductor (solo los que pagan algo)
+      const actual = new Map<string, { nombre: string; monto: number }>()
+      for (const f of filas) {
+        if (!f.conductor_id || !(f.monto > 0)) continue
+        const previo = actual.get(f.conductor_id)
+        actual.set(f.conductor_id, { nombre: f.nombre, monto: (previo?.monto || 0) + f.monto })
+      }
+
+      // Lo que pagó cada uno por esa app la semana anterior
+      const ids = [...actual.keys()]
+      const anteriorPorConductor = new Map<string, number>()
+      for (let i = 0; i < ids.length; i += 200) {
+        const { data, error } = await (supabase.from('pagos_conductores') as any)
+          .select('conductor_id, monto')
+          .eq('tipo_cobro', 'facturacion_semanal')
+          .in('conductor_id', ids.slice(i, i + 200))
+          .ilike('referencia', `Pago ${app} S${semanaAnterior}/${anioAnterior}%`)
+        if (error) throw error
+        for (const p of (data || []) as Array<{ conductor_id: string; monto: number }>) {
+          anteriorPorConductor.set(p.conductor_id, (anteriorPorConductor.get(p.conductor_id) || 0) + (Number(p.monto) || 0))
+        }
+      }
+
+      const comparables = [...actual].filter(([id]) => (anteriorPorConductor.get(id) || 0) > 0)
+      const iguales = comparables.filter(([id, a]) => Math.abs(a.monto - (anteriorPorConductor.get(id) || 0)) < 1)
+      const porMontos = comparables.length >= 3 && iguales.length / comparables.length >= UMBRAL_PAGOS_REPETIDOS
+      const porSemana = semanaArchivo !== null && semanaArchivo === semanaAnterior && semanaArchivo !== semanaPantalla
+      if (!porMontos && !porSemana) return null
+
+      return {
+        app,
+        semanaAnterior,
+        anioAnterior,
+        comparables: comparables.length,
+        iguales: iguales.length,
+        ejemplos: iguales.slice(0, 6).map(([, a]) => ({ nombre: a.nombre, monto: a.monto })),
+        semanaArchivo: porSemana ? semanaArchivo : null,
+      }
+    } catch (error) {
+      console.error('No se pudo comparar el archivo de pagos con la semana anterior:', error)
+      return null
+    }
+  }
+
+  /** Cierra la vista previa de pagos de esa app sin registrar nada. */
+  function cerrarVistaPagosApp(app: 'Cabify' | 'DiDi') {
+    if (app === 'Cabify') {
+      setShowCabifyPagosPreview(false)
+      setCabifyPagosData([])
+    } else {
+      setShowDidiPagosPreview(false)
+      setDidiPagosData([])
+      setDidiNoCruzados([])
+    }
+    setAvisoPagosRepetidos(null)
+  }
+
+  /**
+   * Detalle del aviso "igual a la semana anterior" (se abre desde el aviso o desde Confirmar
+   * Pagos). "Cargar igualmente" sigue con el registro (con su confirmación de siempre);
+   * "Cancelar carga" no carga el archivo; "Revisar" deja la vista previa para revisarla.
+   */
+  async function verAvisoPagosRepetidos(aviso: AvisoPagosRepetidos) {
+    const { app, semanaAnterior, anioAnterior, comparables, iguales, ejemplos, semanaArchivo } = aviso
+    const porcentaje = comparables > 0 ? Math.round((iguales / comparables) * 100) : 0
+    const lista = ejemplos.map(e => `<li>${e.nombre}: <strong>${formatCurrency(e.monto)}</strong></li>`).join('')
+    const r = await Alerta.fire({
+      icon: 'warning',
+      title: `Parece el archivo de la semana ${semanaAnterior}`,
+      html: `<div style="text-align:left;font-size:13px;">
+        ${semanaArchivo !== null ? `<p style="margin:0 0 8px 0">La columna <strong>Semana Fact.</strong> del archivo dice <strong>${semanaArchivo}</strong>.</p>` : ''}
+        ${comparables > 0 ? `<p style="margin:0 0 8px 0">De <strong>${comparables}</strong> conductores que ya cobraron por ${app} en la S${semanaAnterior}/${anioAnterior}, <strong>${iguales}</strong> (${porcentaje}%) tienen exactamente el mismo monto.</p>` : ''}
+        ${lista ? `<ul style="margin:0 0 8px 18px;padding:0;font-size:12px;">${lista}</ul>` : ''}
+        <p style="margin:0;color:#6B7280;font-size:12px">
+          <strong>Cargar igualmente</strong>: se registran los pagos.<br/>
+          <strong>Cancelar carga</strong>: no se carga este archivo, para subir el correcto.<br/>
+          <strong>Revisar</strong>: vuelve a la vista previa sin registrar nada.
+        </p>
+      </div>`,
+      showDenyButton: true,
+      showCancelButton: true,
+      confirmButtonText: 'Cargar igualmente',
+      denyButtonText: 'Cancelar carga',
+      cancelButtonText: 'Revisar',
+      confirmButtonColor: '#7C3AED',
+      width: 480,
+    })
+    if (r.isConfirmed) {
+      setAvisoPagosRepetidos(null)
+      if (app === 'Cabify') await procesarPagosCabifyBatch()
+      else await procesarPagosDidiBatch()
+    } else if (r.isDenied) {
+      cerrarVistaPagosApp(app)
+      showWarning(`Pagos ${app}`, 'No se cargó el archivo. No se registró ningún pago.')
     }
   }
 
@@ -7561,10 +7801,17 @@ export function ReporteFacturacionTab() {
 
       // Pagos en efectivo / ajustes cargados después del cálculo: se ven en la columna Saldo
       const posterioresDidi = await posterioresPorFacturacion(filas)
+      // ¿Es el archivo de la semana anterior? (DiDi no trae semana: solo por montos)
+      const avisoDidi = await detectarPagosRepetidos(
+        'DiDi',
+        filas.map(r => ({ conductor_id: r.conductor_id, nombre: r.conductor_nombre, monto: r.monto_didi })),
+      )
+      setAvisoPagosRepetidos(avisoDidi)
       setDidiPagosData(filas.map(r => ({ ...r, posteriores: posterioresDidi.get(r.facturacion_id) || 0 })))
       setDidiNoCruzados(noCruzados)
       setDidiIgnoradas(lectura.ignoradasMontoCero)
       setShowDidiPagosPreview(true)
+      if (avisoDidi) showWarning('Pagos DiDi', `El archivo parece el de la semana ${avisoDidi.semanaAnterior}. Revisá el aviso antes de confirmar.`)
     } catch (error: any) {
       showError('Error', `No se pudo leer el archivo de DiDi: ${error.message || error}`)
     } finally {
@@ -7881,7 +8128,7 @@ export function ReporteFacturacionTab() {
         title: 'No hay pagos nuevos',
         html: `<div style="text-align:left;font-size:13px;">
           ${yaRegistrados.length > 0 ? `<p>${yaRegistrados.length} conductores ya tienen el Pago Cabify S${semanaNum}/${anioNum} registrado.</p>` : ''}
-          ${sinFacturacion.length > 0 ? `<p>${sinFacturacion.length} conductores del Excel no tienen facturación en esta semana.</p>` : ''}
+          ${sinFacturacion.length > 0 ? `<p>${sinFacturacion.length} conductores del archivo no tienen facturación en esta semana.</p>` : ''}
         </div>`,
         confirmButtonText: 'Entendido',
         confirmButtonColor: '#7C3AED',
@@ -7894,7 +8141,7 @@ export function ReporteFacturacionTab() {
       html: `<div style="text-align:left;font-size:13px;">
         <p>Se registrarán <strong>${aRegistrar.length} pagos</strong> por un total de <strong>${formatCurrency(aRegistrar.reduce((s, d) => s + d.importe_descontar, 0))}</strong></p>
         ${yaRegistrados.length > 0 ? `<p style="color:#B45309;font-size:12px;margin-top:8px;">${yaRegistrados.length} conductores ya tienen este pago registrado y no se vuelven a registrar.</p>` : ''}
-        ${sinFacturacion.length > 0 ? `<p style="color:#B45309;font-size:12px;margin-top:4px;">${sinFacturacion.length} conductores del Excel no tienen facturación en esta semana y se omiten.</p>` : ''}
+        ${sinFacturacion.length > 0 ? `<p style="color:#B45309;font-size:12px;margin-top:4px;">${sinFacturacion.length} conductores del archivo no tienen facturación en esta semana y se omiten.</p>` : ''}
         <p style="color:#6B7280;font-size:12px;margin-top:8px;">Referencia: Pago Cabify S${semanaNum}/${anioNum}</p>
       </div>`,
       icon: 'question',
@@ -11536,7 +11783,8 @@ export function ReporteFacturacionTab() {
     const totalDeuda = aRegistrar.reduce((s, d) => s + d.total_a_pagar, 0)
     const totalYaCobrado = aRegistrar.reduce((s, d) => s + d.monto_cobrado, 0)
     const totalSaldo = aRegistrar.reduce((s, d) => s + (d.total_a_pagar - d.monto_cobrado - d.monto_didi - (d.posteriores || 0)), 0)
-    const cerrar = () => { setShowDidiPagosPreview(false); setDidiPagosData([]); setDidiNoCruzados([]) }
+    const cerrar = () => cerrarVistaPagosApp('DiDi')
+    const avisoDidi = avisoPagosRepetidos?.app === 'DiDi' ? avisoPagosRepetidos : null
 
     return (
       <div className="fact-preview-container">
@@ -11561,9 +11809,19 @@ export function ReporteFacturacionTab() {
             </div>
           </div>
           <div className="fact-preview-header-right">
+            {avisoDidi && (
+              <button
+                className="fact-btn-export fact-btn--preview"
+                style={{ color: '#dc2626', borderColor: '#fca5a5', background: 'rgba(220, 38, 38, 0.06)' }}
+                title={`Parece el archivo de la semana ${avisoDidi.semanaAnterior}`}
+                onClick={() => void verAvisoPagosRepetidos(avisoDidi)}
+              >
+                <AlertTriangle size={12} /> Igual a S{avisoDidi.semanaAnterior}
+              </button>
+            )}
             <button
               className="fact-preview-btn sync"
-              onClick={procesarPagosDidiBatch}
+              onClick={() => void (avisoDidi ? verAvisoPagosRepetidos(avisoDidi) : procesarPagosDidiBatch())}
               disabled={procesandoDidiPagos || aRegistrar.length === 0}
             >
               {procesandoDidiPagos ? <Loader2 size={14} className="spinning" /> : <Banknote size={14} />}
@@ -11676,13 +11934,14 @@ export function ReporteFacturacionTab() {
     const totalSaldo = cabifyPagosData.reduce((s, d) => s + (d.total_a_pagar - d.monto_cobrado - d.importe_descontar - (d.posteriores || 0)), 0)
     const totalYaCobrado = cabifyPagosData.reduce((s, d) => s + d.monto_cobrado, 0)
     const totalDisponible = cabifyPagosData.reduce((s, d) => s + d.disponible, 0)
+    const avisoCabify = avisoPagosRepetidos?.app === 'Cabify' ? avisoPagosRepetidos : null
 
     return (
       <div className="fact-preview-container">
         {/* Header */}
         <div className="fact-preview-header">
           <div className="fact-preview-header-left">
-            <button className="fact-preview-back-btn" onClick={() => { setShowCabifyPagosPreview(false); setCabifyPagosData([]) }}>
+            <button className="fact-preview-back-btn" onClick={() => cerrarVistaPagosApp('Cabify')}>
               <X size={14} /> Volver
             </button>
             <div className="fact-preview-title">
@@ -11696,9 +11955,19 @@ export function ReporteFacturacionTab() {
             </div>
           </div>
           <div className="fact-preview-header-right">
+            {avisoCabify && (
+              <button
+                className="fact-btn-export fact-btn--preview"
+                style={{ color: '#dc2626', borderColor: '#fca5a5', background: 'rgba(220, 38, 38, 0.06)' }}
+                title={`Parece el archivo de la semana ${avisoCabify.semanaAnterior}`}
+                onClick={() => void verAvisoPagosRepetidos(avisoCabify)}
+              >
+                <AlertTriangle size={12} /> Igual a S{avisoCabify.semanaAnterior}
+              </button>
+            )}
             <button
               className="fact-preview-btn sync"
-              onClick={procesarPagosCabifyBatch}
+              onClick={() => void (avisoCabify ? verAvisoPagosRepetidos(avisoCabify) : procesarPagosCabifyBatch())}
               disabled={procesandoCabifyPagos}
             >
               {procesandoCabifyPagos ? <Loader2 size={14} className="spinning" /> : <Banknote size={14} />}
@@ -12521,10 +12790,19 @@ export function ReporteFacturacionTab() {
                   ))}
                   {periodo?.estado === 'cerrado' && (
                     <>
-                      <input type="file" ref={cabifyFileInputRef} accept=".xlsx,.xls" style={{ display: 'none' }} onChange={handleCabifyFileUpload} />
-                      <button className="fact-btn-export fact-btn--preview" onClick={() => cabifyFileInputRef.current?.click()} disabled={loadingCabifyPagos || facturacionesFiltradas.length === 0}>
-                        {loadingCabifyPagos ? <Loader2 size={12} className="spinning" /> : <Upload size={12} />} Pagos Cabify
+                      <button className="fact-btn-export fact-btn--preview" onClick={() => void traerPagosCabifyDeHoja()} disabled={loadingCabifyPagos || facturacionesFiltradas.length === 0} title="Lee lo que Cabify cargó en sus hojas de Grupo CG y 44 Dreams para esta semana">
+                        {loadingCabifyPagos ? <Loader2 size={12} className="spinning" /> : <RefreshCw size={12} />} Traer pagos Cabify
                       </button>
+                      {/* Subida del Excel de pagos Cabify: oculta desde que los pagos se traen de la hoja
+                          de Cabify. Se decide más adelante si se elimina. */}
+                      {MOSTRAR_SUBIDA_EXCEL_CABIFY && (
+                        <>
+                          <input type="file" ref={cabifyFileInputRef} accept=".xlsx,.xls" style={{ display: 'none' }} onChange={handleCabifyFileUpload} />
+                          <button className="fact-btn-export fact-btn--preview" onClick={() => cabifyFileInputRef.current?.click()} disabled={loadingCabifyPagos || facturacionesFiltradas.length === 0} title="Subir el Excel de pagos Cabify">
+                            {loadingCabifyPagos ? <Loader2 size={12} className="spinning" /> : <Upload size={12} />} Pagos Cabify
+                          </button>
+                        </>
+                      )}
                       <input type="file" ref={didiFileInputRef} accept=".xlsx,.xls" style={{ display: 'none' }} onChange={handleDidiFileUpload} />
                       <button className="fact-btn-export fact-btn--preview" onClick={() => didiFileInputRef.current?.click()} disabled={loadingDidiPagos || facturacionesFiltradas.length === 0}>
                         {loadingDidiPagos ? <Loader2 size={12} className="spinning" /> : <Upload size={12} />} Pagos DiDi
